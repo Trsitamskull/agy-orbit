@@ -1,0 +1,5 @@
+cuenta*.json
+.cuenta*.key
+*.tmp
+.agy-cuentas/
+.DS_Store
