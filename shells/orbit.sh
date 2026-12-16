@@ -79,7 +79,8 @@ PY
       if secret-tool lookup service gemini username antigravity-unified > "$tmp" 2>/dev/null && [ -s "$tmp" ]; then
         mv -f "$tmp" "$file"
         chmod 600 "$file"
-        rm -f "$keyfile"
+        printf 'antigravity-unified\n' > "$keyfile"
+        chmod 600 "$keyfile"
         exit 0
       elif secret-tool lookup service gemini username antigravity > "$tmp" 2>/dev/null && [ -s "$tmp" ]; then
         mv -f "$tmp" "$file"
@@ -144,6 +145,25 @@ PY
     echo "Run 'agy login' with your other account and then 'orbit save <N>'."
   }
 
+  _orbit_refresh() {
+    local num="$1"
+    local file="$HOME/.agy-orbit/orbit${num}.json"
+    case "$num" in
+      ''|*[!0-9]*|0)
+        echo "Error: orbit number must be a positive integer (e.g. orbit refresh 1)." >&2
+        return 1
+        ;;
+    esac
+    if [ ! -s "$file" ]; then
+      echo "Error: Orbit ${num} does not exist at $file. Use 'agy login && orbit save ${num}' to create it." >&2
+      return 1
+    fi
+    _orbit_eject
+    echo "Starting 'agy login' to re-authenticate/upgrade Orbit ${num}..."
+    agy login || return 1
+    _orbit_save "$num"
+  }
+
   _orbit_status() {
     local dir="$HOME/.agy-orbit"
     local found=0
@@ -192,6 +212,10 @@ PY
         [ $# -ge 2 ] || { echo "Usage: orbit save <N>" >&2; return 1; }
         _orbit_save "$2"
         ;;
+      refresh)
+        [ $# -ge 2 ] || { echo "Usage: orbit refresh <N>" >&2; return 1; }
+        _orbit_refresh "$2"
+        ;;
       status)
         _orbit_status
         ;;
@@ -200,10 +224,10 @@ PY
         ;;
       -h|--help|help)
         echo "orbit (shell fallback) - Antigravity CLI account switcher"
-        echo "Usage: orbit <N> [args] | orbit save <N> | orbit status | orbit eject"
+        echo "Usage: orbit <N> [args] | orbit save <N> | orbit refresh <N> | orbit status | orbit eject"
         ;;
       *[!0-9]*|'')
-        echo "Error: unknown command '$1'. Use: orbit <N>, orbit save <N>, orbit status, orbit eject." >&2
+        echo "Error: unknown command '$1'. Use: orbit <N>, orbit save <N>, orbit refresh <N>, orbit status, orbit eject." >&2
         return 1
         ;;
       *)

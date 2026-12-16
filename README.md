@@ -69,7 +69,7 @@ Run `orbit` (or `orbit tui`) to open the interactive switcher:
 │ Ready. Select an orbit and press Enter to launch agy.                        │
 └──────────────────────────────────────────────────────────────────────────────┘
 ┌──────────────────────────────────────────────────────────────────────────────┐
-│ ↑/↓ j/k Navigate   Enter Launch agy   n New account   e Eject keyring  q Quit│
+│ ↑/↓ j/k Navigate  Enter Launch  n New  r Re-auth/Upgrade  e Eject  q/Esc Quit│
 └──────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -80,6 +80,7 @@ Run `orbit` (or `orbit tui`) to open the interactive switcher:
 | `↑` / `↓` or `j` / `k` | Select an orbit |
 | `Enter` | Load the selected orbit into the keyring, exit TUI cleanly, and launch `agy` |
 | `n` | Clear local keyring, run `agy login` interactively, and auto-save as the next `orbit<N>.json` |
+| `r` | Re-authenticate the selected orbit (`orbit eject` -> `agy login` -> overwrite `orbit<N>.json` as `[unified]`) |
 | `e` | Eject local keyring (`orbit eject`) without revoking saved tokens and refresh view |
 | `q` / `Esc` | Quit without modifying the keyring |
 
@@ -92,6 +93,7 @@ Run `orbit` (or `orbit tui`) to open the interactive switcher:
 | `agy1 [args...]` | Shortcut for `orbit 1 [args...]`. |
 | `agy2 [args...]` | Shortcut for `orbit 2 [args...]`. |
 | `orbit save <N>` | Save the active keyring session into `~/.agy-orbit/orbit<N>.json` (mode `600`). |
+| `orbit refresh <N>` | Clear local keyring, run `agy login`, and overwrite `orbit<N>.json` with a fresh `[unified]` session. |
 | `orbit status` | Print saved orbits, emails, token status, and `agy login --status`. |
 | `orbit eject` | Clear only the local keyring (`secret-tool clear`) without calling `agy logout`. |
 
@@ -129,6 +131,26 @@ Antigravity CLI stores OAuth credentials in the Linux Secret Service (`org.freed
 2. `username="antigravity"` (legacy / fallback flow)
 
 When `agy` starts, it checks `antigravity-unified` first and falls back to `antigravity`. Whenever `orbit` saves an account, it records whether the session came from `antigravity` in `~/.agy-orbit/.orbit<N>.key`. When switching accounts, `orbit` clears the opposite key before storing the selected JSON so an older entry never takes precedence.
+
+## Troubleshooting / Migrating Legacy Sessions
+
+If an account was authenticated before updating Antigravity CLI (v1.5.31+), its token was saved under the older **`[legacy]`** keyring entry (`username="antigravity"`) instead of **`[unified]`** (`username="antigravity-unified"`). Because newer versions of `agy` prefer the unified OAuth flow, switching back to a `[legacy]` orbit may cause `agy` to open the browser and prompt you to sign in again.
+
+In the `orbit` TUI, legacy orbits are highlighted in yellow as `[legacy - press r to upgrade]`. Upgrade them to `[unified]` with either method:
+
+- **From the TUI:**
+  1. Run `orbit`.
+  2. Select the `[legacy - press r to upgrade]` orbit and press **`r`**.
+  3. Complete `agy login` in the browser; `orbit` automatically clears the local keyring first (without revoking other accounts) and overwrites `orbit<N>.json` and `.orbit<N>.key` (`antigravity-unified`) with `600` permissions.
+
+- **From the CLI:**
+  ```bash
+  orbit refresh 1   # replace 1 with the orbit number to upgrade
+  ```
+  Or manually:
+  ```bash
+  orbit eject && agy login && orbit save 1
+  ```
 
 ## Security
 

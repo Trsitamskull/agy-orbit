@@ -79,7 +79,8 @@ except Exception:
         if secret-tool lookup service gemini username antigravity-unified > "$tmp" 2>/dev/null; and test -s "$tmp"
             mv -f "$tmp" "$file"
             chmod 600 "$file"
-            rm -f "$keyfile"
+            printf 'antigravity-unified\n' > "$keyfile"
+            chmod 600 "$keyfile"
             umask $old_umask
         else if secret-tool lookup service gemini username antigravity > "$tmp" 2>/dev/null; and test -s "$tmp"
             mv -f "$tmp" "$file"
@@ -144,6 +145,23 @@ except Exception:
         echo "Run 'agy login' with your other account and then 'orbit save <N>'."
     end
 
+    function _orbit_refresh
+        set -l num $argv[1]
+        if not string match -qr '^[1-9][0-9]*$' -- "$num"
+            echo "Error: orbit number must be a positive integer (e.g. orbit refresh 1)." >&2
+            return 1
+        end
+        set -l file "$HOME/.agy-orbit/orbit$num.json"
+        if not test -s "$file"
+            echo "Error: Orbit $num does not exist at $file. Use 'agy login && orbit save $num' to create it." >&2
+            return 1
+        end
+        _orbit_eject
+        echo "Starting 'agy login' to re-authenticate/upgrade Orbit $num..."
+        agy login; or return 1
+        _orbit_save "$num"
+    end
+
     function _orbit_status
         set -l dir "$HOME/.agy-orbit"
         set -l found 0
@@ -192,18 +210,24 @@ except Exception:
                     return 1
                 end
                 _orbit_save $argv[2]
+            case refresh
+                if test (count $argv) -lt 2
+                    echo "Usage: orbit refresh <N>" >&2
+                    return 1
+                end
+                _orbit_refresh $argv[2]
             case status
                 _orbit_status
             case eject
                 _orbit_eject
             case -h --help help
                 echo "orbit (shell fallback) - Antigravity CLI account switcher"
-                echo "Usage: orbit <N> [args] | orbit save <N> | orbit status | orbit eject"
+                echo "Usage: orbit <N> [args] | orbit save <N> | orbit refresh <N> | orbit status | orbit eject"
             case '*'
                 if string match -qr '^[1-9][0-9]*$' -- "$argv[1]"
                     _orbit_use $argv
                 else
-                    echo "Error: unknown command '$argv[1]'. Use: orbit <N>, orbit save <N>, orbit status, orbit eject." >&2
+                    echo "Error: unknown command '$argv[1]'. Use: orbit <N>, orbit save <N>, orbit refresh <N>, orbit status, orbit eject." >&2
                     return 1
                 end
         end

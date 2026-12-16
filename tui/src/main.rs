@@ -245,9 +245,7 @@ fn save_orbit(slot: usize) -> Result<(PathBuf, Option<String>, KeyKind), String>
             write_file_0600(&key_path, b"antigravity\n")?;
         }
         KeyKind::Unified => {
-            if key_path.exists() {
-                let _ = fs::remove_file(&key_path);
-            }
+            write_file_0600(&key_path, b"antigravity-unified\n")?;
         }
     }
 
@@ -588,16 +586,54 @@ USAGE:\n  \
   orbit tui             Open interactive TUI account switcher\n  \
   orbit <N> [args...]   Activate orbit <N> and launch 'agy [args...]'\n  \
   orbit save <N>        Save current active keyring session to orbit <N>\n  \
+  orbit refresh <N>     Re-authenticate orbit <N> and upgrade to unified keyring\n  \
   orbit status          List saved orbits and active Antigravity session\n  \
   orbit eject           Clear local keyring session without revoking tokens\n  \
   orbit --help          Show this help message\n  \
   orbit --version       Show version\n\n\
 EXAMPLES:\n  \
   orbit save 1          Save current account as orbit 1\n  \
+  orbit refresh 1       Upgrade a [legacy] orbit 1 session to [unified]\n  \
   orbit eject           Clear local keyring before 'agy login' for account 2\n  \
   orbit 2 -c            Switch to orbit 2 and continue the last conversation",
         env!("CARGO_PKG_VERSION")
     );
+}
+
+fn login_and_save_slot(slot: usize, action_verb: &str) -> Result<(PathBuf, Option<String>, KeyKind), String> {
+    eject_keyring()?;
+    println!("Starting 'agy login' to {action_verb} Orbit {slot} (saved accounts will not be revoked)...");
+    let status = Command::new("agy")
+        .arg("login")
+        .status()
+        .map_err(|e| format!("Failed to launch 'agy login': {e}"))?;
+    if !status.success() {
+        return Err(format!("'agy login' exited with status {status}"));
+    }
+    save_orbit(slot)
+}
+
+fn cmd_refresh(slot: usize) -> Result<(), String> {
+    if slot == 0 {
+        return Err("Orbit number must be 1 or greater.".to_string());
+    }
+    let dir = orbit_dir()?;
+    let path = orbit_json_path(&dir, slot);
+    if !path.is_file() {
+        return Err(format!(
+            "Orbit {slot} does not exist at {}. Use 'agy login && orbit save {slot}' to create it.",
+            path.display()
+        ));
+    }
+
+    let (saved_path, email, key_kind) = login_and_save_slot(slot, "re-authenticate")?;
+    println!(
+        "Refreshed Orbit {slot} at {} ({}) [key: {}]",
+        saved_path.display(),
+        email.as_deref().unwrap_or("unknown email"),
+        key_kind.username()
+    );
+    Ok(())
 }
 
 fn cmd_status() -> Result<(), String> {
@@ -609,12 +645,18 @@ fn cmd_status() -> Result<(), String> {
             let email = entry.email.as_deref().unwrap_or("unknown email");
             let (exp_text, _) = format_expiry_status(entry.expiry_epoch);
             let active_tag = if entry.is_active { " [ACTIVE]" } else { "" };
+            let legacy_hint = if entry.key_kind == KeyKind::Legacy {
+                format!(" [legacy - run 'orbit refresh {}' to upgrade]", entry.slot)
+            } else {
+                String::new()
+            };
             println!(
-                "Orbit {}: {} [key: {}] ({}){}",
+                "Orbit {}: {} [key: {}] ({}){}{}",
                 entry.slot,
                 email,
                 entry.key_kind.username(),
                 exp_text,
+                legacy_hint,
                 active_tag
             );
         }
@@ -838,8 +880,16 @@ fn render_tui(frame: &mut ratatui::Frame, app: &AppState) {
                         },
                     ),
                     Span::styled(
-                        format!(" [{}] ", entry.key_kind.badge()),
-                        Style::default().fg(Color::DarkGray),
+                        match entry.key_kind {
+                            KeyKind::Unified => format!(" [{}] ", entry.key_kind.badge()),
+                            KeyKind::Legacy => " [legacy - press r to upgrade] ".to_string(),
+                        },
+                        match entry.key_kind {
+                            KeyKind::Unified => Style::default().fg(Color::DarkGray),
+                            KeyKind::Legacy => Style::default()
+                                .fg(Color::Yellow)
+                                .add_modifier(Modifier::BOLD),
+                        },
                     ),
                     Span::styled(
                         exp_text,
@@ -894,13 +944,15 @@ fn render_tui(frame: &mut ratatui::Frame, app: &AppState) {
     // Footer keybindings
     let footer = Paragraph::new(Line::from(vec![
         Span::styled(" ↑/↓ j/k ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-        Span::raw("Navigate   "),
+        Span::raw("Navigate  "),
         Span::styled("Enter ", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
-        Span::raw("Launch agy   "),
+        Span::raw("Launch  "),
         Span::styled("n ", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
-        Span::raw("New account   "),
+        Span::raw("New  "),
+        Span::styled("r ", Style::default().fg(Color::LightYellow).add_modifier(Modifier::BOLD)),
+        Span::raw("Re-auth/Upgrade  "),
         Span::styled("e ", Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD)),
-        Span::raw("Eject keyring   "),
+        Span::raw("Eject  "),
         Span::styled("q/Esc ", Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)),
         Span::raw("Quit"),
     ]))
@@ -974,39 +1026,36 @@ fn run_tui() -> Result<(), String> {
                     app.is_error = true;
                 }
             },
-            KeyCode::Char('n') => {
-                let next_slot = next_available_slot(&app.entries);
+            KeyCode::Char('n') | KeyCode::Char('r') => {
+                let is_refresh = key.code == KeyCode::Char('r');
+                let target_slot = if is_refresh {
+                    let Some(entry) = app.entries.get(app.selected) else {
+                        app.status_msg = "No saved orbit selected. Press 'n' to add an account.".to_string();
+                        app.is_error = true;
+                        continue;
+                    };
+                    entry.slot
+                } else {
+                    next_available_slot(&app.entries)
+                };
+
                 guard.leave();
 
-                if let Err(e) = eject_keyring() {
-                    let (new_guard, new_term) =
-                        TuiGuard::enter().map_err(|err| format!("Failed to restore TUI: {err}"))?;
-                    guard = new_guard;
-                    terminal = new_term;
-                    app.status_msg = e;
-                    app.is_error = true;
-                    continue;
-                }
-
-                println!("Starting 'agy login' for Orbit {next_slot} (saved accounts will not be revoked)...");
-                let login_res = Command::new("agy").arg("login").status();
-
-                let result_msg: Result<(usize, String), String> = match login_res {
-                    Ok(st) if st.success() => match save_orbit(next_slot) {
+                let verb = if is_refresh { "re-authenticate/upgrade" } else { "add" };
+                let result_msg: Result<(usize, String), String> =
+                    match login_and_save_slot(target_slot, verb) {
                         Ok((path, email, key_kind)) => Ok((
-                            next_slot,
+                            target_slot,
                             format!(
-                                "Saved Orbit {next_slot} ({}) [{}] to {}",
+                                "{} Orbit {target_slot} ({}) [{}] at {}",
+                                if is_refresh { "Upgraded" } else { "Saved" },
                                 email.as_deref().unwrap_or("unknown email"),
                                 key_kind.username(),
                                 path.display()
                             ),
                         )),
                         Err(e) => Err(e),
-                    },
-                    Ok(st) => Err(format!("'agy login' exited with status {st}")),
-                    Err(e) => Err(format!("Failed to launch 'agy login': {e}")),
-                };
+                    };
 
                 let (new_guard, new_term) =
                     TuiGuard::enter().map_err(|e| format!("Failed to restore TUI: {e}"))?;
@@ -1070,6 +1119,15 @@ fn run() -> Result<(), String> {
                 key_kind.username()
             );
             Ok(())
+        }
+        "refresh" => {
+            let slot_str = args
+                .get(1)
+                .ok_or_else(|| "Usage: orbit refresh <N> (e.g. orbit refresh 1)".to_string())?;
+            let slot: usize = slot_str
+                .parse()
+                .map_err(|_| format!("Invalid orbit number '{slot_str}'. Must be a positive integer."))?;
+            cmd_refresh(slot)
         }
         other => {
             if let Ok(slot) = other.parse::<usize>() {

@@ -118,13 +118,13 @@ if [[ -d "$OLD_DIR" ]]; then
         cp -p "$src_json" "$dst_json"
         chmod 600 "$dst_json"
         echo "Migrated $src_json -> $dst_json (mode 600)"
-      fi
-      src_key="$OLD_DIR/.cuenta${num}.key"
-      dst_key="$ORBIT_DIR/.orbit${num}.key"
-      if [[ -f "$src_key" ]] && [[ ! -e "$dst_key" ]]; then
-        cp -p "$src_key" "$dst_key"
-        chmod 600 "$dst_key"
-        echo "Migrated $src_key -> $dst_key (mode 600)"
+        src_key="$OLD_DIR/.cuenta${num}.key"
+        dst_key="$ORBIT_DIR/.orbit${num}.key"
+        if [[ -f "$src_key" ]] && [[ ! -e "$dst_key" ]]; then
+          cp -p "$src_key" "$dst_key"
+          chmod 600 "$dst_key"
+          echo "Migrated $src_key -> $dst_key (mode 600)"
+        fi
       fi
     fi
   done
