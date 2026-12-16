@@ -1,11 +1,14 @@
 use std::env;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::execute;
@@ -18,7 +21,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::Terminal;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 const SERVICE_NAME: &str = "gemini";
 const KEY_UNIFIED: &str = "antigravity-unified";
@@ -57,6 +60,25 @@ impl KeyKind {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct QuotaBucket {
+    group: String,
+    id: String,
+    name: String,
+    window: String,
+    percent: u8,
+    reset_time: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct UsageCache {
+    updated_at: i64,
+    plan_full: String,
+    plan_short: String,
+    effective_percent: u8,
+    buckets: Vec<QuotaBucket>,
+}
+
 #[derive(Clone, Debug)]
 struct OrbitEntry {
     slot: usize,
@@ -64,6 +86,7 @@ struct OrbitEntry {
     key_kind: KeyKind,
     expiry_epoch: Option<i64>,
     is_active: bool,
+    usage: Option<UsageCache>,
 }
 
 #[derive(Clone, Debug)]
@@ -71,6 +94,11 @@ struct ActiveSession {
     raw: Vec<u8>,
     email: Option<String>,
     key_kind: KeyKind,
+}
+
+fn keyring_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
 }
 
 fn orbit_dir() -> Result<PathBuf, String> {
@@ -92,6 +120,10 @@ fn orbit_json_path(dir: &Path, slot: usize) -> PathBuf {
 
 fn orbit_key_path(dir: &Path, slot: usize) -> PathBuf {
     dir.join(format!(".orbit{slot}.key"))
+}
+
+fn orbit_usage_path(dir: &Path, slot: usize) -> PathBuf {
+    dir.join(format!(".orbit{slot}.usage.json"))
 }
 
 fn parse_slot_filename(name: &str) -> Option<usize> {
@@ -288,6 +320,10 @@ fn delete_orbit(slot: usize) -> Result<(Option<String>, bool), String> {
     if key_path.exists() {
         let _ = fs::remove_file(&key_path);
     }
+    let usage_path = orbit_usage_path(&dir, slot);
+    if usage_path.exists() {
+        let _ = fs::remove_file(&usage_path);
+    }
 
     let mut cleared_keyring = false;
     if was_active && eject_keyring().is_ok() {
@@ -326,6 +362,7 @@ fn load_orbits() -> Result<(Vec<OrbitEntry>, Option<ActiveSession>), String> {
         let email = extract_email_from_bytes(&raw);
         let expiry_epoch = extract_expiry_from_bytes(&raw);
         let key_kind = read_key_kind(&dir, slot);
+        let usage = load_usage_cache(&dir, slot);
 
         let is_active = match &active {
             Some(act) => {
@@ -347,6 +384,7 @@ fn load_orbits() -> Result<(Vec<OrbitEntry>, Option<ActiveSession>), String> {
             key_kind,
             expiry_epoch,
             is_active,
+            usage,
         });
     }
 
@@ -383,12 +421,14 @@ fn activate_orbit(slot: usize) -> Result<OrbitEntry, String> {
 
     let email = extract_email_from_bytes(&raw);
     let expiry_epoch = extract_expiry_from_bytes(&raw);
+    let usage = load_usage_cache(&dir, slot);
     Ok(OrbitEntry {
         slot,
         email,
         key_kind,
         expiry_epoch,
         is_active: true,
+        usage,
     })
 }
 
@@ -621,6 +661,487 @@ fn format_expiry_status(expiry: Option<i64>) -> (String, bool) {
     }
 }
 
+// --- Plan & Quota Usage Cache / Live Fetch ---
+
+fn shorten_plan(full: &str) -> String {
+    let lower = full.to_ascii_lowercase();
+    if lower.contains("ultra") {
+        "Ultra".to_string()
+    } else if lower.contains("pro") {
+        "Pro".to_string()
+    } else if lower.contains("starter") {
+        "Starter".to_string()
+    } else if lower.contains("team premium") {
+        "Team+".to_string()
+    } else if lower.contains("team") {
+        "Team".to_string()
+    } else if lower.contains("free") {
+        "Free".to_string()
+    } else {
+        let trimmed = full.trim();
+        if trimmed.is_empty() {
+            "Unknown".to_string()
+        } else {
+            trimmed.chars().take(12).collect()
+        }
+    }
+}
+
+fn render_quota_bar(percent: u8) -> String {
+    let clamped = percent.min(100) as usize;
+    let filled = (clamped + 5) / 10;
+    let empty = 10usize.saturating_sub(filled);
+    format!("[{}{}]", "█".repeat(filled), "░".repeat(empty))
+}
+
+fn quota_color(percent: u8) -> Color {
+    if percent > 50 {
+        Color::Green
+    } else if percent >= 20 {
+        Color::Yellow
+    } else {
+        Color::Red
+    }
+}
+
+fn format_relative_age(updated_at: i64, now: i64) -> String {
+    let diff = now.saturating_sub(updated_at);
+    if diff < 45 {
+        "updated just now".to_string()
+    } else if diff < 3600 {
+        format!("updated {}m ago", diff / 60)
+    } else if diff < 86_400 {
+        format!("updated {}h ago", diff / 3600)
+    } else {
+        format!("updated {}d ago", diff / 86_400)
+    }
+}
+
+fn extract_tier_display_name(raw: &[u8]) -> Option<String> {
+    let val: Value = serde_json::from_slice(raw).ok()?;
+    val.get("tier_display_name")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn merge_refreshed_token(original_raw: &[u8], refreshed_raw: &[u8]) -> Option<Vec<u8>> {
+    if refreshed_raw.is_empty() {
+        return None;
+    }
+    let mut refreshed_val: Value = serde_json::from_slice(refreshed_raw).ok()?;
+    if let Some(tier) = extract_tier_display_name(original_raw) {
+        if let Value::Object(ref mut map) = refreshed_val {
+            let needs_tier = match map.get("tier_display_name") {
+                Some(Value::String(s)) => s.trim().is_empty(),
+                _ => true,
+            };
+            if needs_tier {
+                map.insert("tier_display_name".to_string(), Value::String(tier));
+            }
+        }
+    }
+    let serialized = serde_json::to_vec(&refreshed_val).ok()?;
+    if serialized == original_raw {
+        None
+    } else {
+        Some(serialized)
+    }
+}
+
+fn parse_agy_usage_json(
+    json_str: &str,
+    existing_tier: Option<&str>,
+    updated_at: i64,
+) -> Result<UsageCache, String> {
+    let root: Value =
+        serde_json::from_str(json_str).map_err(|e| format!("Invalid usage JSON: {e}"))?;
+
+    if root.get("status").and_then(|v| v.as_str()) == Some("ERROR") {
+        let msg = root
+            .get("response")
+            .and_then(|v| v.as_str())
+            .unwrap_or("agy usage returned error");
+        return Err(msg.to_string());
+    }
+
+    let groups = root
+        .pointer("/command/data/groups")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "Missing command.data.groups in usage output".to_string())?;
+
+    let mut buckets = Vec::new();
+    let mut has_5h = false;
+    let mut has_3p = false;
+    let mut has_weekly = false;
+
+    for g in groups {
+        let group_name = g
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Other")
+            .to_string();
+        if group_name.to_ascii_lowercase().contains("claude")
+            || group_name.to_ascii_lowercase().contains("gpt")
+        {
+            has_3p = true;
+        }
+        let Some(arr) = g.get("buckets").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for b in arr {
+            let id = b
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let name = b
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let window = b
+                .get("window")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if window == "5h" {
+                has_5h = true;
+            } else if window == "weekly" {
+                has_weekly = true;
+            }
+            let frac = b
+                .get("remaining_fraction")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0)
+                .clamp(0.0, 1.0);
+            let percent = (frac * 100.0).round() as u8;
+            let reset_time = b
+                .get("reset_time")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+
+            buckets.push(QuotaBucket {
+                group: group_name.clone(),
+                id,
+                name,
+                window,
+                percent,
+                reset_time,
+            });
+        }
+    }
+
+    if buckets.is_empty() {
+        return Err("No quota buckets returned by agy usage".to_string());
+    }
+
+    let gemini_min = buckets
+        .iter()
+        .filter(|b| b.group.to_ascii_lowercase().contains("gemini"))
+        .map(|b| b.percent)
+        .min();
+    let effective_percent = gemini_min
+        .or_else(|| buckets.iter().map(|b| b.percent).min())
+        .unwrap_or(0);
+
+    let plan_full = match existing_tier.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(t) => t.to_string(),
+        None if has_5h || has_3p => "Google AI Pro".to_string(),
+        None if has_weekly => "Antigravity Starter Quota".to_string(),
+        None => "Unknown".to_string(),
+    };
+    let plan_short = shorten_plan(&plan_full);
+
+    Ok(UsageCache {
+        updated_at,
+        plan_full,
+        plan_short,
+        effective_percent,
+        buckets,
+    })
+}
+
+fn load_usage_cache(dir: &Path, slot: usize) -> Option<UsageCache> {
+    let path = orbit_usage_path(dir, slot);
+    let raw = fs::read(path).ok()?;
+    let val: Value = serde_json::from_slice(&raw).ok()?;
+    let updated_at = val.get("updated_at")?.as_i64()?;
+    let plan_full = val.get("plan_full")?.as_str()?.to_string();
+    let plan_short = val
+        .get("plan_short")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| shorten_plan(&plan_full));
+    let effective_percent = val.get("effective_percent")?.as_u64()? as u8;
+
+    let mut buckets = Vec::new();
+    if let Some(arr) = val.get("buckets").and_then(|v| v.as_array()) {
+        for b in arr {
+            buckets.push(QuotaBucket {
+                group: b
+                    .get("group")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                id: b
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                name: b
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                window: b
+                    .get("window")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                percent: b.get("percent").and_then(|v| v.as_u64()).unwrap_or(0) as u8,
+                reset_time: b
+                    .get("reset_time")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string()),
+            });
+        }
+    }
+
+    Some(UsageCache {
+        updated_at,
+        plan_full,
+        plan_short,
+        effective_percent,
+        buckets,
+    })
+}
+
+fn save_usage_cache(dir: &Path, slot: usize, usage: &UsageCache) -> Result<(), String> {
+    let buckets_json: Vec<Value> = usage
+        .buckets
+        .iter()
+        .map(|b| {
+            json!({
+                "group": b.group,
+                "id": b.id,
+                "name": b.name,
+                "window": b.window,
+                "percent": b.percent,
+                "reset_time": b.reset_time,
+            })
+        })
+        .collect();
+
+    let payload = json!({
+        "updated_at": usage.updated_at,
+        "plan_full": usage.plan_full,
+        "plan_short": usage.plan_short,
+        "effective_percent": usage.effective_percent,
+        "buckets": buckets_json,
+    });
+    let bytes = serde_json::to_vec_pretty(&payload)
+        .map_err(|e| format!("Failed to serialize usage cache: {e}"))?;
+
+    let tmp_path = dir.join(format!(".orbit{slot}.usage.tmp"));
+    let final_path = orbit_usage_path(dir, slot);
+    write_file_0600(&tmp_path, &bytes)?;
+    fs::rename(&tmp_path, &final_path)
+        .map_err(|e| format!("Failed to finalize {}: {e}", final_path.display()))?;
+    fs::set_permissions(&final_path, fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("Failed to set 600 permissions on {}: {e}", final_path.display()))?;
+    Ok(())
+}
+
+fn format_usage_breakdown(usage: &UsageCache) -> String {
+    let mut gemini_parts = Vec::new();
+    let mut other_parts = Vec::new();
+    for b in &usage.buckets {
+        let win = if b.window.is_empty() {
+            b.id.as_str()
+        } else {
+            b.window.as_str()
+        };
+        let item = format!("{win} {}%", b.percent);
+        if b.group.to_ascii_lowercase().contains("gemini") {
+            gemini_parts.push(item);
+        } else {
+            other_parts.push(item);
+        }
+    }
+
+    let mut sections = vec![usage.plan_full.clone()];
+    if !gemini_parts.is_empty() {
+        sections.push(format!("Gemini: {}", gemini_parts.join(", ")));
+    }
+    if !other_parts.is_empty() {
+        sections.push(format!("Claude/GPT: {}", other_parts.join(", ")));
+    }
+    sections.join(" | ")
+}
+
+struct KeyringSnapshotGuard {
+    unified: Option<Vec<u8>>,
+    legacy: Option<Vec<u8>>,
+}
+
+impl KeyringSnapshotGuard {
+    fn capture() -> Result<Self, String> {
+        Ok(Self {
+            unified: secret_lookup(KeyKind::Unified)?,
+            legacy: secret_lookup(KeyKind::Legacy)?,
+        })
+    }
+}
+
+impl Drop for KeyringSnapshotGuard {
+    fn drop(&mut self) {
+        let _ = eject_keyring();
+        if let Some(ref data) = self.unified {
+            let _ = secret_store(KeyKind::Unified, data);
+        }
+        if let Some(ref data) = self.legacy {
+            let _ = secret_store(KeyKind::Legacy, data);
+        }
+    }
+}
+
+fn run_agy_usage_json_fast() -> Result<String, String> {
+    let mut child = Command::new("agy")
+        .args(["usage", "--json"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Failed to launch 'agy usage --json': {e}"))?;
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Failed to capture agy stdout".to_string())?;
+    let stderr = child.stderr.take();
+    let stderr_handle = thread::spawn(move || -> String {
+        let mut buf = String::new();
+        if let Some(mut s) = stderr {
+            let _ = s.read_to_string(&mut buf);
+        }
+        buf
+    });
+
+    let mut found_json: Option<String> = None;
+    for line_res in BufReader::new(stdout).lines() {
+        let Ok(line) = line_res else { break };
+        let trimmed = line.trim();
+        if trimmed.starts_with('{') {
+            if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                if val.get("command").is_some() || val.get("status").is_some() {
+                    found_json = Some(trimmed.to_string());
+                    break;
+                }
+            }
+        }
+    }
+
+    if found_json.is_some() {
+        // agy prints the full JSON before finishing background language-server teardown;
+        // wait briefly for clean exit, then terminate lingering teardown so multi-orbit refresh stays snappy.
+        let deadline = Instant::now() + Duration::from_millis(450);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(40)),
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+            }
+        }
+    } else {
+        let _ = child.wait();
+    }
+
+    let err_out = stderr_handle.join().unwrap_or_default();
+    if let Some(json_line) = found_json {
+        Ok(json_line)
+    } else {
+        let msg = err_out.trim();
+        if msg.is_empty() {
+            Err("agy usage --json returned no quota data".to_string())
+        } else {
+            Err(msg.lines().next().unwrap_or(msg).to_string())
+        }
+    }
+}
+
+fn refresh_orbit_usage(slot: usize) -> Result<UsageCache, String> {
+    let _lock = keyring_lock()
+        .lock()
+        .map_err(|_| "Keyring lock poisoned".to_string())?;
+
+    let dir = ensure_orbit_dir()?;
+    let json_path = orbit_json_path(&dir, slot);
+    if !json_path.is_file() {
+        return Err(format!("Orbit {slot} does not exist"));
+    }
+    let orig_raw =
+        fs::read(&json_path).map_err(|e| format!("Failed to read {}: {e}", json_path.display()))?;
+    if orig_raw.is_empty() {
+        return Err(format!("{} is empty", json_path.display()));
+    }
+
+    let key_kind = read_key_kind(&dir, slot);
+    let existing_tier = extract_tier_display_name(&orig_raw);
+    let orig_email = extract_email_from_bytes(&orig_raw);
+
+    let mut guard = KeyringSnapshotGuard::capture()?;
+
+    let orig_snapshot = match key_kind {
+        KeyKind::Unified => guard.unified.as_ref(),
+        KeyKind::Legacy => guard.legacy.as_ref(),
+    };
+    let already_active = match orig_snapshot {
+        Some(bytes) => {
+            bytes == &orig_raw
+                || match (extract_email_from_bytes(bytes), &orig_email) {
+                    (Some(ae), Some(oe)) => ae.eq_ignore_ascii_case(oe),
+                    _ => false,
+                }
+        }
+        None => false,
+    };
+
+    if !already_active {
+        secret_clear(key_kind.opposite())?;
+        secret_store(key_kind, &orig_raw)?;
+    }
+
+    let json_line = run_agy_usage_json_fast()?;
+
+    // Persist any OAuth access_token refresh back to orbit<N>.json (mode 600)
+    if let Ok(Some(refreshed_raw)) = secret_lookup(key_kind) {
+        if let Some(merged) = merge_refreshed_token(&orig_raw, &refreshed_raw) {
+            let tmp_path = dir.join(format!(".orbit{slot}.tmp"));
+            if write_file_0600(&tmp_path, &merged).is_ok() {
+                if fs::rename(&tmp_path, &json_path).is_ok() {
+                    let _ = fs::set_permissions(&json_path, fs::Permissions::from_mode(0o600));
+                }
+            }
+            if already_active {
+                match key_kind {
+                    KeyKind::Unified => guard.unified = Some(merged),
+                    KeyKind::Legacy => guard.legacy = Some(merged),
+                }
+            }
+        }
+    }
+
+    drop(guard);
+
+    let usage = parse_agy_usage_json(&json_line, existing_tier.as_deref(), now_epoch())?;
+    save_usage_cache(&dir, slot, &usage)?;
+    Ok(usage)
+}
+
 // --- CLI Commands ---
 
 fn print_help() {
@@ -633,14 +1154,17 @@ USAGE:\n  \
   orbit save <N>        Save current active keyring session to orbit <N>\n  \
   orbit refresh <N>     Re-authenticate orbit <N> and upgrade to unified keyring\n  \
   orbit remove <N>      Delete saved orbit <N> (aliases: rm, delete)\n  \
-  orbit status          List saved orbits and active Antigravity session\n  \
+  orbit status          List saved orbits and cached quotas (use --refresh for live)\n  \
+  orbit usage           Fetch and display live plan and quota for all saved orbits\n  \
   orbit eject           Clear local keyring session without revoking tokens\n  \
   orbit --help          Show this help message\n  \
   orbit --version       Show version\n\n\
 EXAMPLES:\n  \
   orbit save 1          Save current account as orbit 1\n  \
+  orbit usage           Query live plan and remaining quota across all orbits\n  \
+  orbit status -r       Refresh quotas and show orbit status\n  \
   orbit refresh 1       Upgrade a [legacy] orbit 1 session to [unified]\n  \
-  orbit remove 2        Delete saved orbit 2\n  \
+  orbit remove 2        Delete saved orbit 2\n  \\
   orbit eject           Clear local keyring before 'agy login' for account 2\n  \
   orbit 2 -c            Switch to orbit 2 and continue the last conversation",
         env!("CARGO_PKG_VERSION")
@@ -775,8 +1299,21 @@ fn cmd_refresh(slot: usize) -> Result<(), String> {
     }
 }
 
-fn cmd_status() -> Result<(), String> {
-    let (entries, active) = load_orbits()?;
+fn cmd_status(refresh: bool) -> Result<(), String> {
+    let (mut entries, active) = load_orbits()?;
+    if refresh && !entries.is_empty() {
+        for entry in &mut entries {
+            match refresh_orbit_usage(entry.slot) {
+                Ok(u) => entry.usage = Some(u),
+                Err(e) => eprintln!("Warning: Orbit {} quota refresh failed: {e}", entry.slot),
+            }
+        }
+        if let Ok((reloaded, _)) = load_orbits() {
+            entries = reloaded;
+        }
+    }
+
+    let now = now_epoch();
     if entries.is_empty() {
         println!("No saved orbits found in ~/.agy-orbit.");
     } else {
@@ -789,13 +1326,24 @@ fn cmd_status() -> Result<(), String> {
             } else {
                 String::new()
             };
+            let usage_part = match &entry.usage {
+                Some(u) => format!(
+                    " | {} · {} {}% left · {}",
+                    u.plan_short,
+                    render_quota_bar(u.effective_percent),
+                    u.effective_percent,
+                    format_relative_age(u.updated_at, now)
+                ),
+                None => String::new(),
+            };
             println!(
-                "Orbit {}: {} [key: {}] ({}){}{}",
+                "Orbit {}: {} [key: {}] ({}){}{}{}",
                 entry.slot,
                 email,
                 entry.key_kind.username(),
                 exp_text,
                 legacy_hint,
+                usage_part,
                 active_tag
             );
         }
@@ -817,6 +1365,44 @@ fn cmd_status() -> Result<(), String> {
         }
         if !stderr.trim().is_empty() {
             eprint!("{stderr}");
+        }
+    }
+    Ok(())
+}
+
+fn cmd_usage() -> Result<(), String> {
+    let (entries, _) = load_orbits()?;
+    if entries.is_empty() {
+        println!("No saved orbits found in ~/.agy-orbit.");
+        return Ok(());
+    }
+
+    for entry in &entries {
+        let email = entry.email.as_deref().unwrap_or("unknown email");
+        let active_tag = if entry.is_active { " [ACTIVE]" } else { "" };
+        match refresh_orbit_usage(entry.slot) {
+            Ok(u) => {
+                println!(
+                    "Orbit {}: {} — {} · {} {}% left{}",
+                    entry.slot,
+                    email,
+                    u.plan_full,
+                    render_quota_bar(u.effective_percent),
+                    u.effective_percent,
+                    active_tag
+                );
+                for b in &u.buckets {
+                    let reset = b
+                        .reset_time
+                        .as_deref()
+                        .map(|r| format!(" (resets {r})"))
+                        .unwrap_or_default();
+                    println!("  - {} / {}: {}%{}", b.group, b.name, b.percent, reset);
+                }
+            }
+            Err(e) => {
+                println!("Orbit {}: {}{} — Error: {e}", entry.slot, email, active_tag);
+            }
         }
     }
     Ok(())
@@ -940,7 +1526,7 @@ impl AppState {
     }
 }
 
-fn render_tui(frame: &mut ratatui::Frame, app: &AppState) {
+fn render_tui(frame: &mut ratatui::Frame, app: &AppState, is_refreshing: bool) {
     let area = frame.area();
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -948,7 +1534,7 @@ fn render_tui(frame: &mut ratatui::Frame, app: &AppState) {
         .constraints([
             Constraint::Length(3),
             Constraint::Min(8),
-            Constraint::Length(3),
+            Constraint::Length(4),
             Constraint::Length(3),
         ])
         .split(area);
@@ -988,6 +1574,7 @@ fn render_tui(frame: &mut ratatui::Frame, app: &AppState) {
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(Color::Cyan));
 
+    let now = now_epoch();
     let mut items: Vec<ListItem> = app
         .entries
         .iter()
@@ -996,7 +1583,6 @@ fn render_tui(frame: &mut ratatui::Frame, app: &AppState) {
             let is_sel = idx == app.selected;
             let selector = if is_sel { "❯ " } else { "  " };
             let email = entry.email.as_deref().unwrap_or("<unknown email>");
-            let (exp_text, exp_valid) = format_expiry_status(entry.expiry_epoch);
 
             let mut spans = vec![
                 Span::styled(
@@ -1012,7 +1598,7 @@ fn render_tui(frame: &mut ratatui::Frame, app: &AppState) {
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
-                    format!("{email:<32}"),
+                    format!("{email:<28}"),
                     if is_sel {
                         Style::default()
                             .fg(Color::White)
@@ -1021,27 +1607,48 @@ fn render_tui(frame: &mut ratatui::Frame, app: &AppState) {
                         Style::default().fg(Color::Gray)
                     },
                 ),
-                Span::styled(
-                    match entry.key_kind {
-                        KeyKind::Unified => format!(" [{}] ", entry.key_kind.badge()),
-                        KeyKind::Legacy => " [legacy - press 'r' to upgrade] ".to_string(),
-                    },
-                    match entry.key_kind {
-                        KeyKind::Unified => Style::default().fg(Color::DarkGray),
-                        KeyKind::Legacy => Style::default()
-                            .fg(Color::Yellow)
-                            .add_modifier(Modifier::BOLD),
-                    },
-                ),
-                Span::styled(
-                    exp_text,
-                    Style::default().fg(if exp_valid {
-                        Color::Green
-                    } else {
-                        Color::Yellow
-                    }),
-                ),
             ];
+
+            if entry.key_kind == KeyKind::Legacy {
+                spans.push(Span::styled(
+                    " [legacy - press 'r' to upgrade] ",
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            } else {
+                spans.push(Span::raw("  "));
+            }
+
+            if let Some(u) = &entry.usage {
+                let q_color = quota_color(u.effective_percent);
+                let bar = render_quota_bar(u.effective_percent);
+                let age = format_relative_age(u.updated_at, now);
+                spans.push(Span::styled(
+                    format!("{} · ", u.plan_short),
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD),
+                ));
+                spans.push(Span::styled(
+                    format!("{bar} {:>3}% left", u.effective_percent),
+                    Style::default().fg(q_color).add_modifier(Modifier::BOLD),
+                ));
+                spans.push(Span::styled(
+                    format!(" · {age}"),
+                    Style::default().fg(Color::DarkGray),
+                ));
+            } else if is_refreshing {
+                spans.push(Span::styled(
+                    "checking quota...",
+                    Style::default().fg(Color::DarkGray),
+                ));
+            } else {
+                spans.push(Span::styled(
+                    "no cached quota (press 'u')",
+                    Style::default().fg(Color::DarkGray),
+                ));
+            }
 
             if entry.is_active {
                 spans.push(Span::raw("  "));
@@ -1086,37 +1693,72 @@ fn render_tui(frame: &mut ratatui::Frame, app: &AppState) {
     state.select(Some(app.selected));
     frame.render_stateful_widget(list, chunks[1], &mut state);
 
-    // Status message
+    // Selected detail + Status message
+    let detail_line = if app.is_add_row_selected() {
+        Line::from(vec![
+            Span::styled(" Action: ", Style::default().fg(Color::Cyan)),
+            Span::styled(
+                "Press Enter or 'n' to sign in with another Google account.",
+                Style::default().fg(Color::Gray),
+            ),
+        ])
+    } else if let Some(entry) = app.entries.get(app.selected) {
+        if let Some(u) = &entry.usage {
+            Line::from(vec![
+                Span::styled(" Quota: ", Style::default().fg(Color::Cyan)),
+                Span::styled(format_usage_breakdown(u), Style::default().fg(Color::Gray)),
+            ])
+        } else {
+            Line::from(vec![
+                Span::styled(" Quota: ", Style::default().fg(Color::Cyan)),
+                Span::styled(
+                    if is_refreshing {
+                        "Fetching live quota from Antigravity..."
+                    } else {
+                        "No cached quota yet. Press 'u' to refresh."
+                    },
+                    Style::default().fg(Color::DarkGray),
+                ),
+            ])
+        }
+    } else {
+        Line::from("")
+    };
+
     let status_style = match app.status_tone {
         StatusTone::Normal => Style::default().fg(Color::Gray),
         StatusTone::Success => Style::default().fg(Color::Green),
         StatusTone::Warn => Style::default().fg(Color::Yellow),
         StatusTone::Error => Style::default().fg(Color::Red),
     };
-    let status = Paragraph::new(format!(" {}", app.status_msg))
-        .style(status_style)
-        .wrap(Wrap { trim: true })
-        .block(
-            Block::default()
-                .title(" Status ")
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(Color::DarkGray)),
-        );
+    let status = Paragraph::new(vec![
+        detail_line,
+        Line::from(Span::styled(format!(" {}", app.status_msg), status_style)),
+    ])
+    .wrap(Wrap { trim: true })
+    .block(
+        Block::default()
+            .title(" Details & Status ")
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(Color::DarkGray)),
+    );
     frame.render_widget(status, chunks[2]);
 
     // Footer keybindings
     let footer = Paragraph::new(Line::from(vec![
-        Span::styled(" ↑/↓ j/k ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-        Span::raw("Navigate  "),
+        Span::styled(" ↑/↓ ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+        Span::raw("Nav  "),
         Span::styled("Enter ", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
         Span::raw("Launch  "),
         Span::styled("n ", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
         Span::raw("New  "),
         Span::styled("r ", Style::default().fg(Color::LightYellow).add_modifier(Modifier::BOLD)),
         Span::raw("Upgrade  "),
+        Span::styled("u ", Style::default().fg(Color::LightCyan).add_modifier(Modifier::BOLD)),
+        Span::raw("Usage  "),
         Span::styled("d ", Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)),
-        Span::raw("Delete  "),
+        Span::raw("Del  "),
         Span::styled("e ", Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD)),
         Span::raw("Eject  "),
         Span::styled("q ", Style::default().fg(Color::DarkGray).add_modifier(Modifier::BOLD)),
@@ -1129,6 +1771,99 @@ fn render_tui(frame: &mut ratatui::Frame, app: &AppState) {
             .border_style(Style::default().fg(Color::DarkGray)),
     );
     frame.render_widget(footer, chunks[3]);
+}
+
+enum UsageEvent {
+    Updated { slot: usize, usage: UsageCache },
+    Failed { slot: usize, error: String },
+    Finished { refreshed: usize, failed: usize },
+}
+
+struct UsageWorker {
+    rx: mpsc::Receiver<UsageEvent>,
+    cancel: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+    total: usize,
+    completed: usize,
+    last_error: Option<String>,
+}
+
+impl UsageWorker {
+    fn spawn(slots: Vec<usize>) -> Self {
+        let total = slots.len();
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+
+        let handle = thread::spawn(move || {
+            let mut refreshed = 0usize;
+            let mut failed = 0usize;
+            for slot in slots {
+                if cancel_bg.load(Ordering::SeqCst) {
+                    break;
+                }
+                match refresh_orbit_usage(slot) {
+                    Ok(usage) => {
+                        refreshed += 1;
+                        let _ = tx.send(UsageEvent::Updated { slot, usage });
+                    }
+                    Err(error) => {
+                        failed += 1;
+                        let _ = tx.send(UsageEvent::Failed { slot, error });
+                    }
+                }
+            }
+            let _ = tx.send(UsageEvent::Finished { refreshed, failed });
+        });
+
+        Self {
+            rx,
+            cancel,
+            handle: Some(handle),
+            total,
+            completed: 0,
+            last_error: None,
+        }
+    }
+
+    fn stop(&mut self) {
+        self.cancel.store(true, Ordering::SeqCst);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn stop_usage_worker(worker: &mut Option<UsageWorker>) {
+    if let Some(mut w) = worker.take() {
+        w.stop();
+    }
+}
+
+fn start_usage_refresh(app: &mut AppState, worker: &mut Option<UsageWorker>, is_manual: bool) {
+    if worker.is_some() {
+        if is_manual {
+            app.status_msg = "Quota refresh already in progress...".to_string();
+            app.status_tone = StatusTone::Warn;
+        }
+        return;
+    }
+    let slots: Vec<usize> = app.entries.iter().map(|e| e.slot).collect();
+    if slots.is_empty() {
+        if is_manual {
+            app.status_msg = "No saved orbits to refresh.".to_string();
+            app.status_tone = StatusTone::Warn;
+        }
+        return;
+    }
+    let total = slots.len();
+    *worker = Some(UsageWorker::spawn(slots));
+    app.status_msg = if is_manual {
+        format!("Refreshing quotas... (0/{total})")
+    } else {
+        format!("Refreshing quotas in background... (0/{total})")
+    };
+    app.status_tone = StatusTone::Normal;
 }
 
 fn run_tui_auth_flow(
@@ -1196,12 +1931,69 @@ fn run_tui() -> Result<(), String> {
     let (mut guard, mut terminal) =
         TuiGuard::enter().map_err(|e| format!("Failed to initialize terminal UI: {e}"))?;
 
+    let mut worker: Option<UsageWorker> = None;
+    start_usage_refresh(&mut app, &mut worker, false);
+
     loop {
+        if let Some(ref mut w) = worker {
+            let mut finished_info: Option<(usize, usize)> = None;
+            while let Ok(ev) = w.rx.try_recv() {
+                match ev {
+                    UsageEvent::Updated { slot, usage } => {
+                        w.completed += 1;
+                        if let Some(entry) = app.entries.iter_mut().find(|e| e.slot == slot) {
+                            entry.usage = Some(usage);
+                        }
+                        if app.pending_delete.is_none() {
+                            app.status_msg = format!(
+                                "Refreshing quotas... ({}/{})",
+                                w.completed, w.total
+                            );
+                            app.status_tone = StatusTone::Normal;
+                        }
+                    }
+                    UsageEvent::Failed { slot, error } => {
+                        w.completed += 1;
+                        w.last_error = Some(format!("Orbit {slot}: {error}"));
+                        if app.pending_delete.is_none() {
+                            app.status_msg = format!(
+                                "Refreshing quotas... ({}/{})",
+                                w.completed, w.total
+                            );
+                            app.status_tone = StatusTone::Normal;
+                        }
+                    }
+                    UsageEvent::Finished { refreshed, failed } => {
+                        finished_info = Some((refreshed, failed));
+                    }
+                }
+            }
+            if let Some((refreshed, failed)) = finished_info {
+                let total = w.total;
+                let last_err = w.last_error.take();
+                w.stop();
+                worker = None;
+                if app.pending_delete.is_none() {
+                    if failed == 0 {
+                        app.status_msg = format!("Quotas updated ({refreshed}/{total}).");
+                        app.status_tone = StatusTone::Success;
+                    } else {
+                        let detail = last_err.unwrap_or_else(|| "unknown error".to_string());
+                        app.status_msg = format!(
+                            "Quotas updated ({refreshed} ok, {failed} failed — {detail})."
+                        );
+                        app.status_tone = StatusTone::Warn;
+                    }
+                }
+            }
+        }
+
+        let is_refreshing = worker.is_some();
         terminal
-            .draw(|f| render_tui(f, &app))
+            .draw(|f| render_tui(f, &app, is_refreshing))
             .map_err(|e| format!("Failed to draw TUI: {e}"))?;
 
-        if !event::poll(Duration::from_millis(250)).map_err(|e| format!("Event poll error: {e}"))? {
+        if !event::poll(Duration::from_millis(150)).map_err(|e| format!("Event poll error: {e}"))? {
             continue;
         }
 
@@ -1213,31 +2005,35 @@ fn run_tui() -> Result<(), String> {
         }
 
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            stop_usage_worker(&mut worker);
             guard.leave();
             return Ok(());
         }
 
         if let Some(target) = app.pending_delete.take() {
             match key.code {
-                KeyCode::Char('y') | KeyCode::Char('Y') => match delete_orbit(target.slot) {
-                    Ok((email, cleared_keyring)) => {
-                        app.reload(None);
-                        let email_label = email.as_deref().unwrap_or("unknown email");
-                        app.status_msg = if cleared_keyring {
-                            format!(
-                                "Removed Orbit #{} ({email_label}) and cleared active keyring.",
-                                target.slot
-                            )
-                        } else {
-                            format!("Removed Orbit #{} ({email_label}).", target.slot)
-                        };
-                        app.status_tone = StatusTone::Success;
+                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    stop_usage_worker(&mut worker);
+                    match delete_orbit(target.slot) {
+                        Ok((email, cleared_keyring)) => {
+                            app.reload(None);
+                            let email_label = email.as_deref().unwrap_or("unknown email");
+                            app.status_msg = if cleared_keyring {
+                                format!(
+                                    "Removed Orbit #{} ({email_label}) and cleared active keyring.",
+                                    target.slot
+                                )
+                            } else {
+                                format!("Removed Orbit #{} ({email_label}).", target.slot)
+                            };
+                            app.status_tone = StatusTone::Success;
+                        }
+                        Err(e) => {
+                            app.status_msg = e;
+                            app.status_tone = StatusTone::Error;
+                        }
                     }
-                    Err(e) => {
-                        app.status_msg = e;
-                        app.status_tone = StatusTone::Error;
-                    }
-                },
+                }
                 _ => {
                     app.status_msg = "Delete cancelled.".to_string();
                     app.status_tone = StatusTone::Normal;
@@ -1248,6 +2044,7 @@ fn run_tui() -> Result<(), String> {
 
         match key.code {
             KeyCode::Char('q') | KeyCode::Esc => {
+                stop_usage_worker(&mut worker);
                 guard.leave();
                 return Ok(());
             }
@@ -1257,7 +2054,11 @@ fn run_tui() -> Result<(), String> {
             KeyCode::Down | KeyCode::Char('j') => {
                 app.move_down();
             }
+            KeyCode::Char('u') => {
+                start_usage_refresh(&mut app, &mut worker, true);
+            }
             KeyCode::Enter => {
+                stop_usage_worker(&mut worker);
                 if app.is_add_row_selected() {
                     let next_slot = next_available_slot(&app.entries);
                     run_tui_auth_flow(&mut guard, &mut terminal, &mut app, next_slot, false)?;
@@ -1267,24 +2068,29 @@ fn run_tui() -> Result<(), String> {
                     return exec_agy(&[]);
                 }
             }
-            KeyCode::Char('e') => match eject_keyring() {
-                Ok(()) => {
-                    app.reload(None);
-                    app.status_msg =
-                        "Local keyring ejected (saved orbit files were not modified or revoked)."
-                            .to_string();
-                    app.status_tone = StatusTone::Normal;
+            KeyCode::Char('e') => {
+                stop_usage_worker(&mut worker);
+                match eject_keyring() {
+                    Ok(()) => {
+                        app.reload(None);
+                        app.status_msg =
+                            "Local keyring ejected (saved orbit files were not modified or revoked)."
+                                .to_string();
+                        app.status_tone = StatusTone::Normal;
+                    }
+                    Err(e) => {
+                        app.status_msg = e;
+                        app.status_tone = StatusTone::Error;
+                    }
                 }
-                Err(e) => {
-                    app.status_msg = e;
-                    app.status_tone = StatusTone::Error;
-                }
-            },
+            }
             KeyCode::Char('n') => {
+                stop_usage_worker(&mut worker);
                 let next_slot = next_available_slot(&app.entries);
                 run_tui_auth_flow(&mut guard, &mut terminal, &mut app, next_slot, false)?;
             }
             KeyCode::Char('r') => {
+                stop_usage_worker(&mut worker);
                 if let Some(entry) = app.entries.get(app.selected).cloned() {
                     run_tui_auth_flow(&mut guard, &mut terminal, &mut app, entry.slot, true)?;
                 } else {
@@ -1329,7 +2135,11 @@ fn run() -> Result<(), String> {
             Ok(())
         }
         "tui" => run_tui(),
-        "status" => cmd_status(),
+        "status" => {
+            let refresh = args.iter().skip(1).any(|a| a == "--refresh" || a == "-r");
+            cmd_status(refresh)
+        }
+        "usage" => cmd_usage(),
         "eject" => {
             eject_keyring()?;
             println!("Local keyring cleared (without revoking Google tokens).");
@@ -1422,11 +2232,41 @@ mod tests {
             key_kind: KeyKind::Unified,
             expiry_epoch: None,
             is_active: false,
+            usage: None,
         };
         assert_eq!(next_available_slot(&[]), 1);
         assert_eq!(next_available_slot(&[mk(1)]), 2);
         assert_eq!(next_available_slot(&[mk(1), mk(3)]), 2);
         assert_eq!(next_available_slot(&[mk(1), mk(2)]), 3);
+    }
+
+    #[test]
+    fn test_shorten_and_bar_and_age() {
+        assert_eq!(shorten_plan("Google AI Pro"), "Pro");
+        assert_eq!(shorten_plan("Antigravity Starter Quota"), "Starter");
+        assert_eq!(render_quota_bar(72), "[███████░░░]");
+        assert_eq!(render_quota_bar(0), "[░░░░░░░░░░]");
+        assert_eq!(render_quota_bar(100), "[██████████]");
+        assert_eq!(format_relative_age(100, 110), "updated just now");
+        assert_eq!(format_relative_age(100, 280), "updated 3m ago");
+        assert_eq!(format_relative_age(100, 7300), "updated 2h ago");
+    }
+
+    #[test]
+    fn test_parse_agy_usage_json_and_merge_tier() {
+        let sample = r#"{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.72,"reset_time":"2026-12-23T04:54:07Z"},{"id":"gemini-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":0.91}]},{"name":"Claude and GPT models","buckets":[{"id":"3p-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":1.0}]}]}}}"#;
+        let parsed = parse_agy_usage_json(sample, None, 1000).unwrap();
+        assert_eq!(parsed.plan_full, "Google AI Pro");
+        assert_eq!(parsed.plan_short, "Pro");
+        assert_eq!(parsed.effective_percent, 72);
+        assert_eq!(parsed.buckets.len(), 3);
+
+        let orig = br#"{"tier_display_name":"Google AI Pro","token":{"access_token":"old"}}"#;
+        let refreshed = br#"{"token":{"access_token":"new"}}"#;
+        let merged = merge_refreshed_token(orig, refreshed).unwrap();
+        let val: Value = serde_json::from_slice(&merged).unwrap();
+        assert_eq!(val.get("tier_display_name").and_then(|v| v.as_str()), Some("Google AI Pro"));
+        assert_eq!(val.pointer("/token/access_token").and_then(|v| v.as_str()), Some("new"));
     }
 
     #[test]

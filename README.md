@@ -7,8 +7,9 @@ All your conversations, history, plugins, MCP servers, and local settings remain
 ## Features
 
 - **Never touches `~/.gemini`**: preserves all chat history and workspace state across account switches.
-- **Interactive Rust TUI (`ratatui` + `crossterm`)**: clean terminal UI showing saved accounts, keyring key type, token expiration status, and active indicator (`● ACTIVE`).
-- **Fast CLI subcommands**: `orbit <N>`, `orbit save <N>`, `orbit status`, `orbit eject`, plus shell shortcuts `agy1` and `agy2`.
+- **Interactive Rust TUI (`ratatui` + `crossterm`)**: clean terminal UI with live plan & remaining-quota bars, instant cached startup, non-blocking background refresh, and active indicator (`● ACTIVE`).
+- **Live quota & plan monitoring**: displays each orbit's plan (`Pro`, `Starter`, etc.), color-coded progress bar (`>50%` green, `20–50%` yellow, `<20%` red), and automatically refreshes expired access tokens back to `orbit<N>.json` (`600`).
+- **Fast CLI subcommands**: `orbit <N>`, `orbit save <N>`, `orbit refresh <N>`, `orbit remove <N>`, `orbit usage`, `orbit status [--refresh]`, `orbit eject`, plus shell shortcuts `agy1` and `agy2`.
 - **Cross-shell support (`zsh`, `bash`, `fish`)**: idempotent installer adds `~/.local/bin` to `PATH` and wires shell aliases.
 - **Pure-shell fallback**: if `cargo` is not installed on a machine, `install.sh` automatically configures a pure-shell `orbit` fallback for all CLI subcommands.
 - **Automatic migration**: seamlessly migrates legacy backups from `~/.agy-cuentas` (`cuenta*.json`) into `~/.agy-orbit` (`orbit*.json`) with strict `700`/`600` permissions.
@@ -62,17 +63,24 @@ Run `orbit` (or `orbit tui`) to open the interactive switcher—you can manage, 
 │ ORBIT // Antigravity Account Switcher     Active keyring: user1@example.com  │
 └──────────────────────────────────────────────────────────────────────────────┘
 ┌ Saved Orbits (~/.agy-orbit) ─────────────────────────────────────────────────┐
-│ ❯ [1] user1@example.com               [unified] token: valid (52m left) ● ACTIVE
-│   [2] user2@example.com               [unified] token: expired (auto-refresh) │
+│ ❯ [1] user1@example.com   Pro · [███████░░░] 72% left · updated just now ● ACTIVE
+│   [2] user2@example.com   Pro · [██████████] 96% left · updated 2m ago       │
 │   + [Add new orbit / account] (or press 'n')                                 │
 └──────────────────────────────────────────────────────────────────────────────┘
-┌ Status ──────────────────────────────────────────────────────────────────────┐
-│ Ready. Select an orbit and press Enter to launch agy.                        │
+┌ Details & Status ────────────────────────────────────────────────────────────┐
+│ Quota: Google AI Pro | Gemini: weekly 72%, 5h 91% | Claude/GPT: 5h 100%      │
+│ Quotas updated (2/2).                                                        │
 └──────────────────────────────────────────────────────────────────────────────┘
 ┌──────────────────────────────────────────────────────────────────────────────┐
-│ ↑/↓ j/k Navigate  Enter Launch  n New  r Upgrade  d Delete  e Eject  q Quit  │
+│ ↑/↓ Nav  Enter Launch  n New  r Upgrade  u Usage  d Del  e Eject  q Quit     │
 └──────────────────────────────────────────────────────────────────────────────┘
 ```
+
+### Live Quota Caching & Background Refresh
+
+- On startup, `orbit` immediately displays cached quotas from `~/.agy-orbit/.orbit<N>.usage.json` (mode `600`) for instant opening.
+- In parallel, a background thread queries live plan and quota limits across all saved orbits without blocking arrow-key navigation, automatically updating expired OAuth tokens in `orbit<N>.json` and restoring your active keyring right after.
+- Press **`u`** inside the TUI anytime to trigger a manual refresh (`"Refreshing quotas..."`).
 
 ### Continuous Account Onboarding (Zero-Command Setup)
 
@@ -89,6 +97,7 @@ Run `orbit` (or `orbit tui`) to open the interactive switcher—you can manage, 
 | `Enter` | On an orbit: activate it and launch `agy`; on `+ [Add new orbit]`: register the next orbit |
 | `n` | Snapshot & clear local keyring, run `agy login`, save next `orbit<N>.json`, and return to TUI |
 | `r` | Re-authenticate selected orbit (`orbit eject` -> `agy login` -> overwrite `orbit<N>.json` as `[unified]`) and return to TUI |
+| `u` | Manually refresh live plan & quota for all saved orbits in the background |
 | `d` / `Del` | Delete the selected orbit after confirmation (`y` to confirm; clears keyring if active) |
 | `e` | Eject local keyring (`orbit eject`) without revoking saved tokens and refresh view |
 | `q` / `Esc` | Quit without modifying the keyring |
@@ -104,7 +113,8 @@ Run `orbit` (or `orbit tui`) to open the interactive switcher—you can manage, 
 | `orbit save <N>` | Save the active keyring session into `~/.agy-orbit/orbit<N>.json` (mode `600`). |
 | `orbit refresh <N>` | Clear local keyring, run `agy login`, and overwrite `orbit<N>.json` with a fresh `[unified]` session. |
 | `orbit remove <N>` | Delete saved orbit `<N>` (aliases: `rm`, `delete`). Clears the active keyring if that orbit was active. |
-| `orbit status` | Print saved orbits, emails, token status, and `agy login --status`. |
+| `orbit usage` | Query and print live plan & remaining quota breakdown for all saved orbits without changing the active keyring. |
+| `orbit status [--refresh]` | Print saved orbits and cached quotas (pass `--refresh` / `-r` to update live first) plus `agy login --status`. |
 | `orbit eject` | Clear only the local keyring (`secret-tool clear`) without calling `agy logout`. |
 
 ## Registering Multiple Accounts (CLI Workflow)
@@ -165,8 +175,8 @@ In the `orbit` TUI, legacy orbits are highlighted in yellow as `[legacy - press 
 ## Security
 
 - `~/.agy-orbit` is created with `700` permissions (owner-only access).
-- Every `orbit<N>.json` and `.orbit<N>.key` file is written with `600` permissions.
-- `orbit*.json`, `.orbit*.key`, `.agy-orbit/`, and `tui/target/` are excluded in `.gitignore`.
+- Every `orbit<N>.json`, `.orbit<N>.key`, and `.orbit<N>.usage.json` file is written with `600` permissions.
+- `orbit*.json`, `.orbit*.key`, `.orbit*.usage.json`, `.agy-orbit/`, and `tui/target/` are excluded in `.gitignore`.
 - **Never commit or share `orbit*.json` files**—they contain active OAuth refresh tokens.
 
 ## Uninstallation

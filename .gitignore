@@ -1,5 +1,6 @@
 orbit*.json
 .orbit*.key
+.orbit*.usage.json
 cuenta*.json
 .cuenta*.key
 *.tmp

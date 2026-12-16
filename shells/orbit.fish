@@ -246,16 +246,24 @@ except Exception:
                 _orbit_remove $argv[2]
             case status
                 _orbit_status
+            case usage
+                if type -q agy
+                    echo "Note: multi-orbit quota refresh requires the Rust 'orbit' binary; showing active session usage:" >&2
+                    agy usage
+                else
+                    echo "Error: 'agy' was not found in PATH." >&2
+                    return 1
+                end
             case eject
                 _orbit_eject
             case -h --help help
                 echo "orbit (shell fallback) - Antigravity CLI account switcher"
-                echo "Usage: orbit <N> [args] | orbit save <N> | orbit refresh <N> | orbit remove <N> | orbit status | orbit eject"
+                echo "Usage: orbit <N> [args] | orbit save <N> | orbit refresh <N> | orbit remove <N> | orbit status | orbit usage | orbit eject"
             case '*'
                 if string match -qr '^[1-9][0-9]*$' -- "$argv[1]"
                     _orbit_use $argv
                 else
-                    echo "Error: unknown command '$argv[1]'. Use: orbit <N>, orbit save <N>, orbit refresh <N>, orbit remove <N>, orbit status, orbit eject." >&2
+                    echo "Error: unknown command '$argv[1]'. Use: orbit <N>, orbit save <N>, orbit refresh <N>, orbit remove <N>, orbit status, orbit usage, orbit eject." >&2
                     return 1
                 end
         end

@@ -248,15 +248,24 @@ PY
       status)
         _orbit_status
         ;;
+      usage)
+        if command -v agy >/dev/null 2>&1; then
+          echo "Note: multi-orbit quota refresh requires the Rust 'orbit' binary; showing active session usage:" >&2
+          agy usage
+        else
+          echo "Error: 'agy' was not found in PATH." >&2
+          return 1
+        fi
+        ;;
       eject)
         _orbit_eject
         ;;
       -h|--help|help)
         echo "orbit (shell fallback) - Antigravity CLI account switcher"
-        echo "Usage: orbit <N> [args] | orbit save <N> | orbit refresh <N> | orbit remove <N> | orbit status | orbit eject"
+        echo "Usage: orbit <N> [args] | orbit save <N> | orbit refresh <N> | orbit remove <N> | orbit status | orbit usage | orbit eject"
         ;;
       *[!0-9]*|'')
-        echo "Error: unknown command '$1'. Use: orbit <N>, orbit save <N>, orbit refresh <N>, orbit remove <N>, orbit status, orbit eject." >&2
+        echo "Error: unknown command '$1'. Use: orbit <N>, orbit save <N>, orbit refresh <N>, orbit remove <N>, orbit status, orbit usage, orbit eject." >&2
         return 1
         ;;
       *)
