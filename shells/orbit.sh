@@ -164,6 +164,31 @@ PY
     _orbit_save "$num"
   }
 
+  _orbit_remove() {
+    local num="$1"
+    local dir="$HOME/.agy-orbit"
+    local file="$dir/orbit${num}.json"
+    local keyfile="$dir/.orbit${num}.key"
+    local email=""
+    case "$num" in
+      ''|*[!0-9]*|0)
+        echo "Error: orbit number must be a positive integer (e.g. orbit remove 2)." >&2
+        return 1
+        ;;
+    esac
+    if [ ! -f "$file" ]; then
+      echo "Error: Orbit ${num} does not exist at $file." >&2
+      return 1
+    fi
+    email="$(_orbit_email_from_file "$file")"
+    rm -f "$file" "$keyfile"
+    if [ -n "$email" ]; then
+      echo "Removed Orbit ${num} ($email)."
+    else
+      echo "Removed Orbit ${num}."
+    fi
+  }
+
   _orbit_status() {
     local dir="$HOME/.agy-orbit"
     local found=0
@@ -216,6 +241,10 @@ PY
         [ $# -ge 2 ] || { echo "Usage: orbit refresh <N>" >&2; return 1; }
         _orbit_refresh "$2"
         ;;
+      remove|rm|delete)
+        [ $# -ge 2 ] || { echo "Usage: orbit remove <N>" >&2; return 1; }
+        _orbit_remove "$2"
+        ;;
       status)
         _orbit_status
         ;;
@@ -224,10 +253,10 @@ PY
         ;;
       -h|--help|help)
         echo "orbit (shell fallback) - Antigravity CLI account switcher"
-        echo "Usage: orbit <N> [args] | orbit save <N> | orbit refresh <N> | orbit status | orbit eject"
+        echo "Usage: orbit <N> [args] | orbit save <N> | orbit refresh <N> | orbit remove <N> | orbit status | orbit eject"
         ;;
       *[!0-9]*|'')
-        echo "Error: unknown command '$1'. Use: orbit <N>, orbit save <N>, orbit refresh <N>, orbit status, orbit eject." >&2
+        echo "Error: unknown command '$1'. Use: orbit <N>, orbit save <N>, orbit refresh <N>, orbit remove <N>, orbit status, orbit eject." >&2
         return 1
         ;;
       *)

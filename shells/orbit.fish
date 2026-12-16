@@ -162,6 +162,28 @@ except Exception:
         _orbit_save "$num"
     end
 
+    function _orbit_remove
+        set -l num $argv[1]
+        if not string match -qr '^[1-9][0-9]*$' -- "$num"
+            echo "Error: orbit number must be a positive integer (e.g. orbit remove 2)." >&2
+            return 1
+        end
+        set -l dir "$HOME/.agy-orbit"
+        set -l file "$dir/orbit$num.json"
+        set -l keyfile "$dir/.orbit$num.key"
+        if not test -f "$file"
+            echo "Error: Orbit $num does not exist at $file." >&2
+            return 1
+        end
+        set -l email (_orbit_email_from_file "$file")
+        rm -f "$file" "$keyfile"
+        if test -n "$email"
+            echo "Removed Orbit $num ($email)."
+        else
+            echo "Removed Orbit $num."
+        end
+    end
+
     function _orbit_status
         set -l dir "$HOME/.agy-orbit"
         set -l found 0
@@ -216,18 +238,24 @@ except Exception:
                     return 1
                 end
                 _orbit_refresh $argv[2]
+            case remove rm delete
+                if test (count $argv) -lt 2
+                    echo "Usage: orbit remove <N>" >&2
+                    return 1
+                end
+                _orbit_remove $argv[2]
             case status
                 _orbit_status
             case eject
                 _orbit_eject
             case -h --help help
                 echo "orbit (shell fallback) - Antigravity CLI account switcher"
-                echo "Usage: orbit <N> [args] | orbit save <N> | orbit refresh <N> | orbit status | orbit eject"
+                echo "Usage: orbit <N> [args] | orbit save <N> | orbit refresh <N> | orbit remove <N> | orbit status | orbit eject"
             case '*'
                 if string match -qr '^[1-9][0-9]*$' -- "$argv[1]"
                     _orbit_use $argv
                 else
-                    echo "Error: unknown command '$argv[1]'. Use: orbit <N>, orbit save <N>, orbit refresh <N>, orbit status, orbit eject." >&2
+                    echo "Error: unknown command '$argv[1]'. Use: orbit <N>, orbit save <N>, orbit refresh <N>, orbit remove <N>, orbit status, orbit eject." >&2
                     return 1
                 end
         end

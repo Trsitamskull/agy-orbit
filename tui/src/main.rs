@@ -257,6 +257,46 @@ fn save_orbit(slot: usize) -> Result<(PathBuf, Option<String>, KeyKind), String>
     Ok((final_path, active.email, active.key_kind))
 }
 
+fn delete_orbit(slot: usize) -> Result<(Option<String>, bool), String> {
+    if slot == 0 {
+        return Err("Orbit number must be 1 or greater.".to_string());
+    }
+    let dir = orbit_dir()?;
+    let json_path = orbit_json_path(&dir, slot);
+    let key_path = orbit_key_path(&dir, slot);
+
+    if !json_path.is_file() {
+        return Err(format!("Orbit {slot} does not exist at {}.", json_path.display()));
+    }
+
+    let raw = fs::read(&json_path).unwrap_or_default();
+    let email = extract_email_from_bytes(&raw);
+
+    let was_active = match get_active_session().unwrap_or(None) {
+        Some(act) => {
+            (!raw.is_empty() && act.raw == raw)
+                || match (&act.email, &email) {
+                    (Some(ae), Some(oe)) => ae.eq_ignore_ascii_case(oe),
+                    _ => false,
+                }
+        }
+        None => false,
+    };
+
+    fs::remove_file(&json_path)
+        .map_err(|e| format!("Failed to remove {}: {e}", json_path.display()))?;
+    if key_path.exists() {
+        let _ = fs::remove_file(&key_path);
+    }
+
+    let mut cleared_keyring = false;
+    if was_active && eject_keyring().is_ok() {
+        cleared_keyring = true;
+    }
+
+    Ok((email, cleared_keyring))
+}
+
 fn load_orbits() -> Result<(Vec<OrbitEntry>, Option<ActiveSession>), String> {
     let dir = orbit_dir()?;
     let active = get_active_session().unwrap_or(None);
@@ -592,6 +632,7 @@ USAGE:\n  \
   orbit <N> [args...]   Activate orbit <N> and launch 'agy [args...]'\n  \
   orbit save <N>        Save current active keyring session to orbit <N>\n  \
   orbit refresh <N>     Re-authenticate orbit <N> and upgrade to unified keyring\n  \
+  orbit remove <N>      Delete saved orbit <N> (aliases: rm, delete)\n  \
   orbit status          List saved orbits and active Antigravity session\n  \
   orbit eject           Clear local keyring session without revoking tokens\n  \
   orbit --help          Show this help message\n  \
@@ -599,6 +640,7 @@ USAGE:\n  \
 EXAMPLES:\n  \
   orbit save 1          Save current account as orbit 1\n  \
   orbit refresh 1       Upgrade a [legacy] orbit 1 session to [unified]\n  \
+  orbit remove 2        Delete saved orbit 2\n  \
   orbit eject           Clear local keyring before 'agy login' for account 2\n  \
   orbit 2 -c            Switch to orbit 2 and continue the last conversation",
         env!("CARGO_PKG_VERSION")
@@ -834,6 +876,7 @@ struct AppState {
     entries: Vec<OrbitEntry>,
     active: Option<ActiveSession>,
     selected: usize,
+    pending_delete: Option<OrbitEntry>,
     status_msg: String,
     status_tone: StatusTone,
 }
@@ -846,6 +889,7 @@ impl AppState {
             entries,
             active,
             selected,
+            pending_delete: None,
             status_msg: "Ready. Select an orbit and press Enter to launch agy.".to_string(),
             status_tone: StatusTone::Normal,
         })
@@ -1070,10 +1114,12 @@ fn render_tui(frame: &mut ratatui::Frame, app: &AppState) {
         Span::styled("n ", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
         Span::raw("New  "),
         Span::styled("r ", Style::default().fg(Color::LightYellow).add_modifier(Modifier::BOLD)),
-        Span::raw("Re-auth/Upgrade  "),
+        Span::raw("Upgrade  "),
+        Span::styled("d ", Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)),
+        Span::raw("Delete  "),
         Span::styled("e ", Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD)),
         Span::raw("Eject  "),
-        Span::styled("q/Esc ", Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)),
+        Span::styled("q ", Style::default().fg(Color::DarkGray).add_modifier(Modifier::BOLD)),
         Span::raw("Quit"),
     ]))
     .block(
@@ -1171,6 +1217,35 @@ fn run_tui() -> Result<(), String> {
             return Ok(());
         }
 
+        if let Some(target) = app.pending_delete.take() {
+            match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') => match delete_orbit(target.slot) {
+                    Ok((email, cleared_keyring)) => {
+                        app.reload(None);
+                        let email_label = email.as_deref().unwrap_or("unknown email");
+                        app.status_msg = if cleared_keyring {
+                            format!(
+                                "Removed Orbit #{} ({email_label}) and cleared active keyring.",
+                                target.slot
+                            )
+                        } else {
+                            format!("Removed Orbit #{} ({email_label}).", target.slot)
+                        };
+                        app.status_tone = StatusTone::Success;
+                    }
+                    Err(e) => {
+                        app.status_msg = e;
+                        app.status_tone = StatusTone::Error;
+                    }
+                },
+                _ => {
+                    app.status_msg = "Delete cancelled.".to_string();
+                    app.status_tone = StatusTone::Normal;
+                }
+            }
+            continue;
+        }
+
         match key.code {
             KeyCode::Char('q') | KeyCode::Esc => {
                 guard.leave();
@@ -1216,6 +1291,20 @@ fn run_tui() -> Result<(), String> {
                     app.status_msg =
                         "Select a saved orbit to refresh/upgrade, or press Enter/'n' to add a new one."
                             .to_string();
+                    app.status_tone = StatusTone::Warn;
+                }
+            }
+            KeyCode::Char('d') | KeyCode::Delete => {
+                if let Some(entry) = app.entries.get(app.selected).cloned() {
+                    let email_label = entry.email.as_deref().unwrap_or("unknown email").to_string();
+                    app.status_msg = format!(
+                        "Delete Orbit #{} ({email_label})? Press 'y' to confirm or any other key to cancel.",
+                        entry.slot
+                    );
+                    app.status_tone = StatusTone::Warn;
+                    app.pending_delete = Some(entry);
+                } else {
+                    app.status_msg = "Select a saved orbit to delete.".to_string();
                     app.status_tone = StatusTone::Warn;
                 }
             }
@@ -1271,6 +1360,22 @@ fn run() -> Result<(), String> {
                 .parse()
                 .map_err(|_| format!("Invalid orbit number '{slot_str}'. Must be a positive integer."))?;
             cmd_refresh(slot)
+        }
+        "remove" | "rm" | "delete" => {
+            let slot_str = args
+                .get(1)
+                .ok_or_else(|| "Usage: orbit remove <N> (e.g. orbit remove 2)".to_string())?;
+            let slot: usize = slot_str
+                .parse()
+                .map_err(|_| format!("Invalid orbit number '{slot_str}'. Must be a positive integer."))?;
+            let (email, cleared_keyring) = delete_orbit(slot)?;
+            let email_label = email.as_deref().unwrap_or("unknown email");
+            if cleared_keyring {
+                println!("Removed Orbit {slot} ({email_label}) and cleared active keyring.");
+            } else {
+                println!("Removed Orbit {slot} ({email_label}).");
+            }
+            Ok(())
         }
         other => {
             if let Ok(slot) = other.parse::<usize>() {

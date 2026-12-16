@@ -70,7 +70,7 @@ Run `orbit` (or `orbit tui`) to open the interactive switcher—you can manage, 
 │ Ready. Select an orbit and press Enter to launch agy.                        │
 └──────────────────────────────────────────────────────────────────────────────┘
 ┌──────────────────────────────────────────────────────────────────────────────┐
-│ ↑/↓ j/k Navigate  Enter Launch  n New  r Re-auth/Upgrade  e Eject  q/Esc Quit│
+│ ↑/↓ j/k Navigate  Enter Launch  n New  r Upgrade  d Delete  e Eject  q Quit  │
 └──────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -89,6 +89,7 @@ Run `orbit` (or `orbit tui`) to open the interactive switcher—you can manage, 
 | `Enter` | On an orbit: activate it and launch `agy`; on `+ [Add new orbit]`: register the next orbit |
 | `n` | Snapshot & clear local keyring, run `agy login`, save next `orbit<N>.json`, and return to TUI |
 | `r` | Re-authenticate selected orbit (`orbit eject` -> `agy login` -> overwrite `orbit<N>.json` as `[unified]`) and return to TUI |
+| `d` / `Del` | Delete the selected orbit after confirmation (`y` to confirm; clears keyring if active) |
 | `e` | Eject local keyring (`orbit eject`) without revoking saved tokens and refresh view |
 | `q` / `Esc` | Quit without modifying the keyring |
 
@@ -102,6 +103,7 @@ Run `orbit` (or `orbit tui`) to open the interactive switcher—you can manage, 
 | `agy2 [args...]` | Shortcut for `orbit 2 [args...]`. |
 | `orbit save <N>` | Save the active keyring session into `~/.agy-orbit/orbit<N>.json` (mode `600`). |
 | `orbit refresh <N>` | Clear local keyring, run `agy login`, and overwrite `orbit<N>.json` with a fresh `[unified]` session. |
+| `orbit remove <N>` | Delete saved orbit `<N>` (aliases: `rm`, `delete`). Clears the active keyring if that orbit was active. |
 | `orbit status` | Print saved orbits, emails, token status, and `agy login --status`. |
 | `orbit eject` | Clear only the local keyring (`secret-tool clear`) without calling `agy logout`. |
 
