@@ -4,7 +4,7 @@ use std::io::{self, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
@@ -183,6 +183,11 @@ fn eject_keyring() -> Result<(), String> {
     secret_clear(KeyKind::Unified)?;
     secret_clear(KeyKind::Legacy)?;
     Ok(())
+}
+
+fn restore_session(session: &ActiveSession) -> Result<(), String> {
+    secret_clear(session.key_kind.opposite())?;
+    secret_store(session.key_kind, &session.raw)
 }
 
 fn get_active_session() -> Result<Option<ActiveSession>, String> {
@@ -600,17 +605,87 @@ EXAMPLES:\n  \
     );
 }
 
-fn login_and_save_slot(slot: usize, action_verb: &str) -> Result<(PathBuf, Option<String>, KeyKind), String> {
-    eject_keyring()?;
-    println!("Starting 'agy login' to {action_verb} Orbit {slot} (saved accounts will not be revoked)...");
-    let status = Command::new("agy")
-        .arg("login")
-        .status()
-        .map_err(|e| format!("Failed to launch 'agy login': {e}"))?;
-    if !status.success() {
-        return Err(format!("'agy login' exited with status {status}"));
+fn run_agy_login_interactive() -> io::Result<ExitStatus> {
+    // Ignore SIGINT in parent while agy login runs so Ctrl+C cancels login cleanly
+    // without terminating orbit before it can restore the previous keyring & TUI.
+    let prev_sigint = unsafe { libc::signal(libc::SIGINT, libc::SIG_IGN) };
+    let mut cmd = Command::new("agy");
+    cmd.arg("login");
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::signal(libc::SIGINT, libc::SIG_DFL);
+            Ok(())
+        });
     }
-    save_orbit(slot)
+    let res = cmd.status();
+    unsafe {
+        libc::signal(libc::SIGINT, prev_sigint);
+    }
+    res
+}
+
+enum LoginOutcome {
+    Saved {
+        path: PathBuf,
+        email: Option<String>,
+        key_kind: KeyKind,
+    },
+    Cancelled {
+        restored_previous: bool,
+        reason: String,
+    },
+}
+
+fn login_and_save_slot(slot: usize, prompt_banner: &str) -> Result<LoginOutcome, String> {
+    let previous = get_active_session().ok().flatten();
+    if let Err(e) = eject_keyring() {
+        if let Some(prev) = &previous {
+            let _ = restore_session(prev);
+        }
+        return Err(e);
+    }
+
+    println!("{prompt_banner}");
+    let status = match run_agy_login_interactive() {
+        Ok(st) => st,
+        Err(e) => {
+            if let Some(prev) = &previous {
+                let _ = restore_session(prev);
+            }
+            return Err(format!("Failed to launch 'agy login': {e}"));
+        }
+    };
+
+    if !status.success() {
+        let restored = previous
+            .as_ref()
+            .is_some_and(|prev| restore_session(prev).is_ok());
+        return Ok(LoginOutcome::Cancelled {
+            restored_previous: restored,
+            reason: format!("'agy login' did not complete ({status})"),
+        });
+    }
+
+    match save_orbit(slot) {
+        Ok((path, email, key_kind)) => Ok(LoginOutcome::Saved {
+            path,
+            email,
+            key_kind,
+        }),
+        Err(err) => {
+            let restored = previous
+                .as_ref()
+                .is_some_and(|prev| restore_session(prev).is_ok());
+            if restored {
+                Ok(LoginOutcome::Cancelled {
+                    restored_previous: true,
+                    reason: err,
+                })
+            } else {
+                Err(err)
+            }
+        }
+    }
 }
 
 fn cmd_refresh(slot: usize) -> Result<(), String> {
@@ -626,14 +701,36 @@ fn cmd_refresh(slot: usize) -> Result<(), String> {
         ));
     }
 
-    let (saved_path, email, key_kind) = login_and_save_slot(slot, "re-authenticate")?;
-    println!(
-        "Refreshed Orbit {slot} at {} ({}) [key: {}]",
-        saved_path.display(),
-        email.as_deref().unwrap_or("unknown email"),
-        key_kind.username()
-    );
-    Ok(())
+    match login_and_save_slot(
+        slot,
+        &format!("Re-authenticating Orbit #{slot} (saved accounts will not be revoked)..."),
+    )? {
+        LoginOutcome::Saved {
+            path: saved_path,
+            email,
+            key_kind,
+        } => {
+            println!(
+                "Refreshed Orbit {slot} at {} ({}) [key: {}]",
+                saved_path.display(),
+                email.as_deref().unwrap_or("unknown email"),
+                key_kind.username()
+            );
+            Ok(())
+        }
+        LoginOutcome::Cancelled {
+            restored_previous,
+            reason,
+        } => {
+            if restored_previous {
+                Err(format!(
+                    "Login cancelled — previous keyring restored ({reason})."
+                ))
+            } else {
+                Err(format!("Login cancelled ({reason})."))
+            }
+        }
+    }
 }
 
 fn cmd_status() -> Result<(), String> {
@@ -725,12 +822,20 @@ fn install_panic_hook() {
     }));
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StatusTone {
+    Normal,
+    Success,
+    Warn,
+    Error,
+}
+
 struct AppState {
     entries: Vec<OrbitEntry>,
     active: Option<ActiveSession>,
     selected: usize,
     status_msg: String,
-    is_error: bool,
+    status_tone: StatusTone,
 }
 
 impl AppState {
@@ -742,8 +847,16 @@ impl AppState {
             active,
             selected,
             status_msg: "Ready. Select an orbit and press Enter to launch agy.".to_string(),
-            is_error: false,
+            status_tone: StatusTone::Normal,
         })
+    }
+
+    fn total_rows(&self) -> usize {
+        self.entries.len() + 1
+    }
+
+    fn is_add_row_selected(&self) -> bool {
+        self.selected >= self.entries.len()
     }
 
     fn reload(&mut self, select_slot: Option<usize>) {
@@ -757,35 +870,29 @@ impl AppState {
                         return;
                     }
                 }
-                if self.entries.is_empty() {
-                    self.selected = 0;
-                } else if self.selected >= self.entries.len() {
-                    self.selected = self.entries.len() - 1;
+                let max_idx = self.total_rows() - 1;
+                if self.selected > max_idx {
+                    self.selected = max_idx;
                 }
             }
             Err(e) => {
                 self.status_msg = e;
-                self.is_error = true;
+                self.status_tone = StatusTone::Error;
             }
         }
     }
 
     fn move_up(&mut self) {
-        if self.entries.is_empty() {
-            return;
-        }
+        let total = self.total_rows();
         if self.selected == 0 {
-            self.selected = self.entries.len() - 1;
+            self.selected = total - 1;
         } else {
             self.selected -= 1;
         }
     }
 
     fn move_down(&mut self) {
-        if self.entries.is_empty() {
-            return;
-        }
-        self.selected = (self.selected + 1) % self.entries.len();
+        self.selected = (self.selected + 1) % self.total_rows();
     }
 }
 
@@ -830,108 +937,121 @@ fn render_tui(frame: &mut ratatui::Frame, app: &AppState) {
     );
     frame.render_widget(header, chunks[0]);
 
-    // Orbit List
+    // Orbit List (always includes the trailing "+ [Add new orbit / account]" row)
     let list_block = Block::default()
         .title(" Saved Orbits (~/.agy-orbit) ")
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(Color::Cyan));
 
-    if app.entries.is_empty() {
-        let empty = Paragraph::new(
-            "No saved accounts yet.\n\nPress 'n' to sign in with 'agy login' and save Orbit 1,\nor press 'q' to quit.",
-        )
-        .style(Style::default().fg(Color::Yellow))
-        .wrap(Wrap { trim: true })
-        .block(list_block);
-        frame.render_widget(empty, chunks[1]);
-    } else {
-        let items: Vec<ListItem> = app
-            .entries
-            .iter()
-            .enumerate()
-            .map(|(idx, entry)| {
-                let is_sel = idx == app.selected;
-                let selector = if is_sel { "❯ " } else { "  " };
-                let email = entry.email.as_deref().unwrap_or("<unknown email>");
-                let (exp_text, exp_valid) = format_expiry_status(entry.expiry_epoch);
+    let mut items: Vec<ListItem> = app
+        .entries
+        .iter()
+        .enumerate()
+        .map(|(idx, entry)| {
+            let is_sel = idx == app.selected;
+            let selector = if is_sel { "❯ " } else { "  " };
+            let email = entry.email.as_deref().unwrap_or("<unknown email>");
+            let (exp_text, exp_valid) = format_expiry_status(entry.expiry_epoch);
 
-                let mut spans = vec![
-                    Span::styled(
-                        selector,
+            let mut spans = vec![
+                Span::styled(
+                    selector,
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("[{}] ", entry.slot),
+                    Style::default()
+                        .fg(Color::LightBlue)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("{email:<32}"),
+                    if is_sel {
                         Style::default()
-                            .fg(Color::Cyan)
+                            .fg(Color::White)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(Color::Gray)
+                    },
+                ),
+                Span::styled(
+                    match entry.key_kind {
+                        KeyKind::Unified => format!(" [{}] ", entry.key_kind.badge()),
+                        KeyKind::Legacy => " [legacy - press 'r' to upgrade] ".to_string(),
+                    },
+                    match entry.key_kind {
+                        KeyKind::Unified => Style::default().fg(Color::DarkGray),
+                        KeyKind::Legacy => Style::default()
+                            .fg(Color::Yellow)
                             .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        format!("[{}] ", entry.slot),
-                        Style::default()
-                            .fg(Color::LightBlue)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        format!("{email:<32}"),
-                        if is_sel {
-                            Style::default()
-                                .fg(Color::White)
-                                .add_modifier(Modifier::BOLD)
-                        } else {
-                            Style::default().fg(Color::Gray)
-                        },
-                    ),
-                    Span::styled(
-                        match entry.key_kind {
-                            KeyKind::Unified => format!(" [{}] ", entry.key_kind.badge()),
-                            KeyKind::Legacy => " [legacy - press r to upgrade] ".to_string(),
-                        },
-                        match entry.key_kind {
-                            KeyKind::Unified => Style::default().fg(Color::DarkGray),
-                            KeyKind::Legacy => Style::default()
-                                .fg(Color::Yellow)
-                                .add_modifier(Modifier::BOLD),
-                        },
-                    ),
-                    Span::styled(
-                        exp_text,
-                        Style::default().fg(if exp_valid {
-                            Color::Green
-                        } else {
-                            Color::Yellow
-                        }),
-                    ),
-                ];
+                    },
+                ),
+                Span::styled(
+                    exp_text,
+                    Style::default().fg(if exp_valid {
+                        Color::Green
+                    } else {
+                        Color::Yellow
+                    }),
+                ),
+            ];
 
-                if entry.is_active {
-                    spans.push(Span::raw("  "));
-                    spans.push(Span::styled(
-                        "● ACTIVE",
-                        Style::default()
-                            .fg(Color::Green)
-                            .add_modifier(Modifier::BOLD),
-                    ));
-                }
+            if entry.is_active {
+                spans.push(Span::raw("  "));
+                spans.push(Span::styled(
+                    "● ACTIVE",
+                    Style::default()
+                        .fg(Color::Green)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            }
 
-                ListItem::new(Line::from(spans))
-            })
-            .collect();
+            ListItem::new(Line::from(spans))
+        })
+        .collect();
 
-        let list = List::new(items)
-            .block(list_block)
-            .highlight_style(Style::default().bg(Color::Rgb(30, 38, 52)));
+    let add_idx = app.entries.len();
+    let add_selected = app.selected == add_idx;
+    items.push(ListItem::new(Line::from(vec![
+        Span::styled(
+            if add_selected { "❯ " } else { "  " },
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            "+ [Add new orbit / account] (or press 'n')",
+            if add_selected {
+                Style::default()
+                    .fg(Color::LightCyan)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::Cyan)
+            },
+        ),
+    ])));
 
-        let mut state = ListState::default();
-        state.select(Some(app.selected));
-        frame.render_stateful_widget(list, chunks[1], &mut state);
-    }
+    let list = List::new(items)
+        .block(list_block)
+        .highlight_style(Style::default().bg(Color::Rgb(30, 38, 52)));
+
+    let mut state = ListState::default();
+    state.select(Some(app.selected));
+    frame.render_stateful_widget(list, chunks[1], &mut state);
 
     // Status message
-    let status_style = if app.is_error {
-        Style::default().fg(Color::Red)
-    } else {
-        Style::default().fg(Color::Gray)
+    let status_style = match app.status_tone {
+        StatusTone::Normal => Style::default().fg(Color::Gray),
+        StatusTone::Success => Style::default().fg(Color::Green),
+        StatusTone::Warn => Style::default().fg(Color::Yellow),
+        StatusTone::Error => Style::default().fg(Color::Red),
     };
     let status = Paragraph::new(format!(" {}", app.status_msg))
         .style(status_style)
+        .wrap(Wrap { trim: true })
         .block(
             Block::default()
                 .title(" Status ")
@@ -963,6 +1083,65 @@ fn render_tui(frame: &mut ratatui::Frame, app: &AppState) {
             .border_style(Style::default().fg(Color::DarkGray)),
     );
     frame.render_widget(footer, chunks[3]);
+}
+
+fn run_tui_auth_flow(
+    guard: &mut TuiGuard,
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    app: &mut AppState,
+    slot: usize,
+    is_refresh: bool,
+) -> Result<(), String> {
+    guard.leave();
+
+    let banner = if is_refresh {
+        format!("Re-authenticating Orbit #{slot} (saved accounts will not be revoked)...")
+    } else {
+        format!("Registering Orbit #{slot} (saved accounts will not be revoked)...")
+    };
+
+    let outcome = login_and_save_slot(slot, &banner);
+
+    let (new_guard, new_term) =
+        TuiGuard::enter().map_err(|e| format!("Failed to restore TUI: {e}"))?;
+    *guard = new_guard;
+    *terminal = new_term;
+    let _ = terminal.clear();
+
+    match outcome {
+        Ok(LoginOutcome::Saved {
+            email, key_kind, ..
+        }) => {
+            let email_label = email.as_deref().unwrap_or("unknown email");
+            app.reload(Some(slot));
+            app.status_msg = if is_refresh {
+                format!("Upgraded Orbit #{slot} ({email_label}) to [{}].", key_kind.badge())
+            } else {
+                format!(
+                    "Saved Orbit #{slot} ({email_label}). Press 'n' to add another or Enter to launch."
+                )
+            };
+            app.status_tone = StatusTone::Success;
+        }
+        Ok(LoginOutcome::Cancelled {
+            restored_previous,
+            ..
+        }) => {
+            app.reload(None);
+            app.status_msg = if restored_previous {
+                "Login cancelled — previous keyring restored.".to_string()
+            } else {
+                "Login cancelled — keyring remains empty.".to_string()
+            };
+            app.status_tone = StatusTone::Warn;
+        }
+        Err(err_msg) => {
+            app.reload(None);
+            app.status_msg = err_msg;
+            app.status_tone = StatusTone::Error;
+        }
+    }
+    Ok(())
 }
 
 fn run_tui() -> Result<(), String> {
@@ -1004,13 +1183,13 @@ fn run_tui() -> Result<(), String> {
                 app.move_down();
             }
             KeyCode::Enter => {
-                if let Some(entry) = app.entries.get(app.selected).cloned() {
+                if app.is_add_row_selected() {
+                    let next_slot = next_available_slot(&app.entries);
+                    run_tui_auth_flow(&mut guard, &mut terminal, &mut app, next_slot, false)?;
+                } else if let Some(entry) = app.entries.get(app.selected).cloned() {
                     guard.leave();
                     activate_orbit(entry.slot)?;
                     return exec_agy(&[]);
-                } else {
-                    app.status_msg = "No saved orbit selected. Press 'n' to add an account.".to_string();
-                    app.is_error = true;
                 }
             }
             KeyCode::Char('e') => match eject_keyring() {
@@ -1019,61 +1198,25 @@ fn run_tui() -> Result<(), String> {
                     app.status_msg =
                         "Local keyring ejected (saved orbit files were not modified or revoked)."
                             .to_string();
-                    app.is_error = false;
+                    app.status_tone = StatusTone::Normal;
                 }
                 Err(e) => {
                     app.status_msg = e;
-                    app.is_error = true;
+                    app.status_tone = StatusTone::Error;
                 }
             },
-            KeyCode::Char('n') | KeyCode::Char('r') => {
-                let is_refresh = key.code == KeyCode::Char('r');
-                let target_slot = if is_refresh {
-                    let Some(entry) = app.entries.get(app.selected) else {
-                        app.status_msg = "No saved orbit selected. Press 'n' to add an account.".to_string();
-                        app.is_error = true;
-                        continue;
-                    };
-                    entry.slot
+            KeyCode::Char('n') => {
+                let next_slot = next_available_slot(&app.entries);
+                run_tui_auth_flow(&mut guard, &mut terminal, &mut app, next_slot, false)?;
+            }
+            KeyCode::Char('r') => {
+                if let Some(entry) = app.entries.get(app.selected).cloned() {
+                    run_tui_auth_flow(&mut guard, &mut terminal, &mut app, entry.slot, true)?;
                 } else {
-                    next_available_slot(&app.entries)
-                };
-
-                guard.leave();
-
-                let verb = if is_refresh { "re-authenticate/upgrade" } else { "add" };
-                let result_msg: Result<(usize, String), String> =
-                    match login_and_save_slot(target_slot, verb) {
-                        Ok((path, email, key_kind)) => Ok((
-                            target_slot,
-                            format!(
-                                "{} Orbit {target_slot} ({}) [{}] at {}",
-                                if is_refresh { "Upgraded" } else { "Saved" },
-                                email.as_deref().unwrap_or("unknown email"),
-                                key_kind.username(),
-                                path.display()
-                            ),
-                        )),
-                        Err(e) => Err(e),
-                    };
-
-                let (new_guard, new_term) =
-                    TuiGuard::enter().map_err(|e| format!("Failed to restore TUI: {e}"))?;
-                guard = new_guard;
-                terminal = new_term;
-                let _ = terminal.clear();
-
-                match result_msg {
-                    Ok((slot, msg)) => {
-                        app.reload(Some(slot));
-                        app.status_msg = msg;
-                        app.is_error = false;
-                    }
-                    Err(err_msg) => {
-                        app.reload(None);
-                        app.status_msg = err_msg;
-                        app.is_error = true;
-                    }
+                    app.status_msg =
+                        "Select a saved orbit to refresh/upgrade, or press Enter/'n' to add a new one."
+                            .to_string();
+                    app.status_tone = StatusTone::Warn;
                 }
             }
             _ => {}

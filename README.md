@@ -55,7 +55,7 @@ Optional installer flags:
 
 ## Interactive TUI
 
-Run `orbit` (or `orbit tui`) to open the interactive switcher:
+Run `orbit` (or `orbit tui`) to open the interactive switcher—you can manage, add multiple accounts back-to-back, and upgrade `[legacy]` sessions without ever leaving the TUI:
 
 ```text
 ┌──────────────────────────────────────────────────────────────────────────────┐
@@ -64,6 +64,7 @@ Run `orbit` (or `orbit tui`) to open the interactive switcher:
 ┌ Saved Orbits (~/.agy-orbit) ─────────────────────────────────────────────────┐
 │ ❯ [1] user1@example.com               [unified] token: valid (52m left) ● ACTIVE
 │   [2] user2@example.com               [unified] token: expired (auto-refresh) │
+│   + [Add new orbit / account] (or press 'n')                                 │
 └──────────────────────────────────────────────────────────────────────────────┘
 ┌ Status ──────────────────────────────────────────────────────────────────────┐
 │ Ready. Select an orbit and press Enter to launch agy.                        │
@@ -73,14 +74,21 @@ Run `orbit` (or `orbit tui`) to open the interactive switcher:
 └──────────────────────────────────────────────────────────────────────────────┘
 ```
 
+### Continuous Account Onboarding (Zero-Command Setup)
+
+1. Run `orbit`.
+2. Press **`n`** (or select `+ [Add new orbit / account]` with `↑`/`↓` and press `Enter`).
+3. `orbit` automatically snapshots your active keyring, clears it locally without revoking tokens, runs `agy login`, saves the new session to `~/.agy-orbit/orbit<N>.json` (`600`), and **returns straight to the TUI** with the cursor on your new orbit.
+4. Repeat `n` to register as many accounts as you want in one session, or press `Enter` to launch `agy`. If you cancel `agy login` (`Ctrl+C`), `orbit` restores your previous keyring session automatically.
+
 ### TUI Keybindings
 
 | Key | Action |
 | :--- | :--- |
-| `↑` / `↓` or `j` / `k` | Select an orbit |
-| `Enter` | Load the selected orbit into the keyring, exit TUI cleanly, and launch `agy` |
-| `n` | Clear local keyring, run `agy login` interactively, and auto-save as the next `orbit<N>.json` |
-| `r` | Re-authenticate the selected orbit (`orbit eject` -> `agy login` -> overwrite `orbit<N>.json` as `[unified]`) |
+| `↑` / `↓` or `j` / `k` | Navigate saved orbits and `+ [Add new orbit / account]` |
+| `Enter` | On an orbit: activate it and launch `agy`; on `+ [Add new orbit]`: register the next orbit |
+| `n` | Snapshot & clear local keyring, run `agy login`, save next `orbit<N>.json`, and return to TUI |
+| `r` | Re-authenticate selected orbit (`orbit eject` -> `agy login` -> overwrite `orbit<N>.json` as `[unified]`) and return to TUI |
 | `e` | Eject local keyring (`orbit eject`) without revoking saved tokens and refresh view |
 | `q` / `Esc` | Quit without modifying the keyring |
 
@@ -136,11 +144,11 @@ When `agy` starts, it checks `antigravity-unified` first and falls back to `anti
 
 If an account was authenticated before updating Antigravity CLI (v1.5.31+), its token was saved under the older **`[legacy]`** keyring entry (`username="antigravity"`) instead of **`[unified]`** (`username="antigravity-unified"`). Because newer versions of `agy` prefer the unified OAuth flow, switching back to a `[legacy]` orbit may cause `agy` to open the browser and prompt you to sign in again.
 
-In the `orbit` TUI, legacy orbits are highlighted in yellow as `[legacy - press r to upgrade]`. Upgrade them to `[unified]` with either method:
+In the `orbit` TUI, legacy orbits are highlighted in yellow as `[legacy - press 'r' to upgrade]`. Upgrade them to `[unified]` with either method:
 
 - **From the TUI:**
   1. Run `orbit`.
-  2. Select the `[legacy - press r to upgrade]` orbit and press **`r`**.
+  2. Select the `[legacy - press 'r' to upgrade]` orbit and press **`r`**.
   3. Complete `agy login` in the browser; `orbit` automatically clears the local keyring first (without revoking other accounts) and overwrites `orbit<N>.json` and `.orbit<N>.key` (`antigravity-unified`) with `600` permissions.
 
 - **From the CLI:**
