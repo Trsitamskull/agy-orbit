@@ -1,17 +1,22 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-MARKER_START="# >>> agy-account-switcher >>>"
-MARKER_END="# <<< agy-account-switcher <<<"
+ORBIT_START="# >>> agy-orbit >>>"
+ORBIT_END="# <<< agy-orbit <<<"
+OLD_SWITCHER_START="# >>> agy-account-switcher >>>"
+OLD_SWITCHER_END="# <<< agy-account-switcher <<<"
+OLD_INLINE_START="# --- Antigravity CLI: alternador de cuentas (sin tocar ~/.gemini) ---"
+OLD_INLINE_END="# --- Fin Antigravity CLI: alternador de cuentas ---"
+
 PURGE=0
 
 usage() {
   cat <<'EOF'
-Uso: ./uninstall.sh [opciones]
+Usage: ./uninstall.sh [options]
 
-Opciones:
-  --purge     Elimina también ~/.agy-cuentas y las sesiones guardadas (cuenta1.json, cuenta2.json)
-  -h, --help  Muestra esta ayuda
+Options:
+  --purge     Also delete ~/.agy-orbit and all saved account JSON files
+  -h, --help  Show this help message
 EOF
 }
 
@@ -26,40 +31,50 @@ while [[ $# -gt 0 ]]; do
       exit 0
       ;;
     *)
-      echo "Opción desconocida: $1" >&2
+      echo "Unknown option: $1" >&2
       usage >&2
       exit 1
       ;;
   esac
 done
 
-remove_block() {
+strip_block() {
   local file="$1"
+  local start="$2"
+  local end="$3"
   [[ -f "$file" ]] || return 0
-  if grep -Fq "$MARKER_START" "$file"; then
+  if grep -Fq "$start" "$file"; then
     local tmp
     tmp="$(mktemp)"
-    awk -v start="$MARKER_START" -v end="$MARKER_END" '
-      $0 == start { skip=1; next }
-      $0 == end { skip=0; next }
+    awk -v s="$start" -v e="$end" '
+      $0 == s { skip=1; next }
+      $0 == e { skip=0; next }
       !skip { print }
     ' "$file" > "$tmp"
     mv -f "$tmp" "$file"
-    echo "Bloque eliminado de: $file"
+    return 0
   fi
+  return 1
 }
 
-remove_block "$HOME/.zshrc"
-remove_block "$HOME/.bashrc"
-remove_block "$HOME/.config/fish/config.fish"
+for rc in "$HOME/.zshrc" "$HOME/.bashrc" "$HOME/.config/fish/config.fish"; do
+  removed=0
+  strip_block "$rc" "$ORBIT_START" "$ORBIT_END" && removed=1 || true
+  strip_block "$rc" "$OLD_SWITCHER_START" "$OLD_SWITCHER_END" && removed=1 || true
+  strip_block "$rc" "$OLD_INLINE_START" "$OLD_INLINE_END" && removed=1 || true
+  if [[ "$removed" -eq 1 ]]; then
+    echo "Removed agy-orbit configuration from: $rc"
+  fi
+done
 
-rm -f "$HOME/.agy-cuentas/switcher.sh" "$HOME/.agy-cuentas/switcher.fish"
+rm -f "$HOME/.local/bin/orbit"
+rm -f "$HOME/.agy-orbit/orbit.sh" "$HOME/.agy-orbit/orbit.fish"
 
 if [[ "$PURGE" -eq 1 ]]; then
-  rm -rf "$HOME/.agy-cuentas"
-  echo "Eliminado $HOME/.agy-cuentas (incluidas las cuentas guardadas)."
+  rm -rf "$HOME/.agy-orbit"
+  echo "Removed $HOME/.agy-orbit (including all saved orbits)."
 else
-  echo "Scripts desinstalados. Se conservaron tus sesiones en $HOME/.agy-cuentas (usa --purge para borrarlas)."
+  echo "Uninstalled binary and shell hooks. Saved orbits in $HOME/.agy-orbit were preserved (use --purge to remove them)."
 fi
 
-echo "No se modificó ~/.gemini. Recarga tu shell para aplicar los cambios."
+echo "~/.gemini was not modified. Reload your shell to apply changes."

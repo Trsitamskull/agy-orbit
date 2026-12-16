@@ -1,5 +1,10 @@
+orbit*.json
+.orbit*.key
 cuenta*.json
 .cuenta*.key
 *.tmp
+.agy-orbit/
 .agy-cuentas/
+tui/target/
+.directory
 .DS_Store

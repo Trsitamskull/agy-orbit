@@ -1,0 +1,1158 @@
+use std::env;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::execute;
+use crossterm::terminal::{
+    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
+};
+use ratatui::backend::CrosstermBackend;
+use ratatui::layout::{Constraint, Direction, Layout};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, BorderType, Borders, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::Terminal;
+use serde_json::Value;
+
+const SERVICE_NAME: &str = "gemini";
+const KEY_UNIFIED: &str = "antigravity-unified";
+const KEY_LEGACY: &str = "antigravity";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyKind {
+    Unified,
+    Legacy,
+}
+
+impl KeyKind {
+    fn username(self) -> &'static str {
+        match self {
+            KeyKind::Unified => KEY_UNIFIED,
+            KeyKind::Legacy => KEY_LEGACY,
+        }
+    }
+
+    fn opposite(self) -> KeyKind {
+        match self {
+            KeyKind::Unified => KeyKind::Legacy,
+            KeyKind::Legacy => KeyKind::Unified,
+        }
+    }
+
+    fn label(self) -> String {
+        format!("Password for '{}' on '{}'", self.username(), SERVICE_NAME)
+    }
+
+    fn badge(self) -> &'static str {
+        match self {
+            KeyKind::Unified => "unified",
+            KeyKind::Legacy => "legacy",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct OrbitEntry {
+    slot: usize,
+    email: Option<String>,
+    key_kind: KeyKind,
+    expiry_epoch: Option<i64>,
+    is_active: bool,
+}
+
+#[derive(Clone, Debug)]
+struct ActiveSession {
+    raw: Vec<u8>,
+    email: Option<String>,
+    key_kind: KeyKind,
+}
+
+fn orbit_dir() -> Result<PathBuf, String> {
+    let home = env::var_os("HOME").ok_or_else(|| "HOME environment variable is not set".to_string())?;
+    Ok(PathBuf::from(home).join(".agy-orbit"))
+}
+
+fn ensure_orbit_dir() -> Result<PathBuf, String> {
+    let dir = orbit_dir()?;
+    fs::create_dir_all(&dir).map_err(|e| format!("Failed to create {}: {e}", dir.display()))?;
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("Failed to set 700 permissions on {}: {e}", dir.display()))?;
+    Ok(dir)
+}
+
+fn orbit_json_path(dir: &Path, slot: usize) -> PathBuf {
+    dir.join(format!("orbit{slot}.json"))
+}
+
+fn orbit_key_path(dir: &Path, slot: usize) -> PathBuf {
+    dir.join(format!(".orbit{slot}.key"))
+}
+
+fn parse_slot_filename(name: &str) -> Option<usize> {
+    let rest = name.strip_prefix("orbit")?.strip_suffix(".json")?;
+    if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let slot: usize = rest.parse().ok()?;
+    if slot == 0 {
+        None
+    } else {
+        Some(slot)
+    }
+}
+
+fn read_key_kind(dir: &Path, slot: usize) -> KeyKind {
+    let keyfile = orbit_key_path(dir, slot);
+    match fs::read_to_string(keyfile) {
+        Ok(content) if content.trim() == KEY_LEGACY => KeyKind::Legacy,
+        _ => KeyKind::Unified,
+    }
+}
+
+fn secret_lookup(kind: KeyKind) -> Result<Option<Vec<u8>>, String> {
+    let output = Command::new("secret-tool")
+        .args(["lookup", "service", SERVICE_NAME, "username", kind.username()])
+        .output()
+        .map_err(|e| format!("Failed to run secret-tool (is libsecret installed?): {e}"))?;
+
+    if output.status.success() && !output.stdout.is_empty() {
+        Ok(Some(output.stdout))
+    } else {
+        Ok(None)
+    }
+}
+
+fn secret_clear(kind: KeyKind) -> Result<(), String> {
+    let status = Command::new("secret-tool")
+        .args(["clear", "service", SERVICE_NAME, "username", kind.username()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|e| format!("Failed to run secret-tool clear: {e}"))?;
+
+    if status.success() || status.code() == Some(1) {
+        Ok(())
+    } else {
+        Err(format!("secret-tool clear exited with status {status}"))
+    }
+}
+
+fn secret_store(kind: KeyKind, data: &[u8]) -> Result<(), String> {
+    let label = kind.label();
+    let mut child = Command::new("secret-tool")
+        .args([
+            "store",
+            "--label",
+            &label,
+            "service",
+            SERVICE_NAME,
+            "username",
+            kind.username(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Failed to spawn secret-tool store: {e}"))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(data)
+            .map_err(|e| format!("Failed to write credentials to secret-tool: {e}"))?;
+    }
+
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("Failed waiting for secret-tool store: {e}"))?;
+
+    if output.status.success() {
+        Ok(())
+    } else {
+        let err = String::from_utf8_lossy(&output.stderr);
+        Err(format!("secret-tool store failed: {}", err.trim()))
+    }
+}
+
+fn eject_keyring() -> Result<(), String> {
+    secret_clear(KeyKind::Unified)?;
+    secret_clear(KeyKind::Legacy)?;
+    Ok(())
+}
+
+fn get_active_session() -> Result<Option<ActiveSession>, String> {
+    if let Some(raw) = secret_lookup(KeyKind::Unified)? {
+        let email = extract_email_from_bytes(&raw);
+        return Ok(Some(ActiveSession {
+            raw,
+            email,
+            key_kind: KeyKind::Unified,
+        }));
+    }
+    if let Some(raw) = secret_lookup(KeyKind::Legacy)? {
+        let email = extract_email_from_bytes(&raw);
+        return Ok(Some(ActiveSession {
+            raw,
+            email,
+            key_kind: KeyKind::Legacy,
+        }));
+    }
+    Ok(None)
+}
+
+fn write_file_0600(path: &Path, content: &[u8]) -> Result<(), String> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|e| format!("Failed to open {}: {e}", path.display()))?;
+    file.write_all(content)
+        .map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
+    file.sync_all()
+        .map_err(|e| format!("Failed to sync {}: {e}", path.display()))?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("Failed to set 600 permissions on {}: {e}", path.display()))?;
+    Ok(())
+}
+
+fn save_orbit(slot: usize) -> Result<(PathBuf, Option<String>, KeyKind), String> {
+    if slot == 0 {
+        return Err("Slot number must be 1 or greater".to_string());
+    }
+    let dir = ensure_orbit_dir()?;
+    let active = get_active_session()?
+        .ok_or_else(|| "No active Antigravity session found in the system keyring.".to_string())?;
+
+    let tmp_path = dir.join(format!(".orbit{slot}.tmp"));
+    let final_path = orbit_json_path(&dir, slot);
+    let key_path = orbit_key_path(&dir, slot);
+
+    write_file_0600(&tmp_path, &active.raw)?;
+    fs::rename(&tmp_path, &final_path)
+        .map_err(|e| format!("Failed to finalize {}: {e}", final_path.display()))?;
+    fs::set_permissions(&final_path, fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("Failed to set 600 permissions on {}: {e}", final_path.display()))?;
+
+    match active.key_kind {
+        KeyKind::Legacy => {
+            write_file_0600(&key_path, b"antigravity\n")?;
+        }
+        KeyKind::Unified => {
+            if key_path.exists() {
+                let _ = fs::remove_file(&key_path);
+            }
+        }
+    }
+
+    Ok((final_path, active.email, active.key_kind))
+}
+
+fn load_orbits() -> Result<(Vec<OrbitEntry>, Option<ActiveSession>), String> {
+    let dir = orbit_dir()?;
+    let active = get_active_session().unwrap_or(None);
+
+    if !dir.exists() {
+        return Ok((Vec::new(), active));
+    }
+
+    let mut entries = Vec::new();
+    let rd = fs::read_dir(&dir).map_err(|e| format!("Failed to read {}: {e}", dir.display()))?;
+    for item in rd {
+        let Ok(item) = item else { continue };
+        let path = item.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Some(slot) = parse_slot_filename(fname) else {
+            continue;
+        };
+        let Ok(raw) = fs::read(&path) else { continue };
+        if raw.is_empty() {
+            continue;
+        }
+        let email = extract_email_from_bytes(&raw);
+        let expiry_epoch = extract_expiry_from_bytes(&raw);
+        let key_kind = read_key_kind(&dir, slot);
+
+        let is_active = match &active {
+            Some(act) => {
+                if act.raw == raw {
+                    true
+                } else {
+                    match (&act.email, &email) {
+                        (Some(ae), Some(oe)) => ae.eq_ignore_ascii_case(oe),
+                        _ => false,
+                    }
+                }
+            }
+            None => false,
+        };
+
+        entries.push(OrbitEntry {
+            slot,
+            email,
+            key_kind,
+            expiry_epoch,
+            is_active,
+        });
+    }
+
+    entries.sort_by_key(|e| e.slot);
+    Ok((entries, active))
+}
+
+fn next_available_slot(entries: &[OrbitEntry]) -> usize {
+    let mut candidate = 1usize;
+    while entries.iter().any(|e| e.slot == candidate) {
+        candidate += 1;
+    }
+    candidate
+}
+
+fn activate_orbit(slot: usize) -> Result<OrbitEntry, String> {
+    let dir = orbit_dir()?;
+    let path = orbit_json_path(&dir, slot);
+    if !path.is_file() {
+        return Err(format!(
+            "Orbit {slot} does not exist at {}. Sign in with that account and run 'orbit save {slot}'.",
+            path.display()
+        ));
+    }
+    let raw = fs::read(&path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+    if raw.is_empty() {
+        return Err(format!("{} is empty.", path.display()));
+    }
+
+    let key_kind = read_key_kind(&dir, slot);
+    // Clear the opposite keyring entry so agy never picks a stale higher-priority key.
+    secret_clear(key_kind.opposite())?;
+    secret_store(key_kind, &raw)?;
+
+    let email = extract_email_from_bytes(&raw);
+    let expiry_epoch = extract_expiry_from_bytes(&raw);
+    Ok(OrbitEntry {
+        slot,
+        email,
+        key_kind,
+        expiry_epoch,
+        is_active: true,
+    })
+}
+
+fn exec_agy(args: &[String]) -> Result<(), String> {
+    let err = Command::new("agy").args(args).exec();
+    Err(format!("Failed to launch 'agy': {err}"))
+}
+
+// --- JSON & Token Parsing Helpers ---
+
+fn extract_email_from_bytes(raw: &[u8]) -> Option<String> {
+    let val: Value = serde_json::from_slice(raw).ok()?;
+    find_email_in_value(&val)
+}
+
+fn find_email_in_value(val: &Value) -> Option<String> {
+    match val {
+        Value::Object(map) => {
+            for key in ["id_token_email", "email"] {
+                if let Some(Value::String(s)) = map.get(key) {
+                    if s.contains('@') {
+                        return Some(s.clone());
+                    }
+                }
+            }
+            if let Some(Value::String(jwt)) = map.get("id_token") {
+                if let Some(email) = extract_email_from_jwt(jwt) {
+                    return Some(email);
+                }
+            }
+            for v in map.values() {
+                if let Some(email) = find_email_in_value(v) {
+                    return Some(email);
+                }
+            }
+            None
+        }
+        Value::Array(arr) => {
+            for v in arr {
+                if let Some(email) = find_email_in_value(v) {
+                    return Some(email);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn extract_email_from_jwt(jwt: &str) -> Option<String> {
+    let mut parts = jwt.split('.');
+    let _header = parts.next()?;
+    let payload_b64 = parts.next()?;
+    let _sig = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let decoded = decode_base64url(payload_b64)?;
+    let claims: Value = serde_json::from_slice(&decoded).ok()?;
+    if let Some(Value::String(email)) = claims.get("email") {
+        if email.contains('@') {
+            return Some(email.clone());
+        }
+    }
+    None
+}
+
+fn decode_base64url(input: &str) -> Option<Vec<u8>> {
+    let mut vals = Vec::with_capacity(input.len());
+    for b in input.bytes() {
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'-' | b'+' => 62,
+            b'_' | b'/' => 63,
+            b'=' => break,
+            _ => return None,
+        };
+        vals.push(v);
+    }
+
+    let mut out = Vec::with_capacity((vals.len() * 3) / 4);
+    let mut i = 0;
+    while i + 1 < vals.len() {
+        let b0 = vals[i];
+        let b1 = vals[i + 1];
+        out.push((b0 << 2) | (b1 >> 4));
+        if i + 2 < vals.len() {
+            let b2 = vals[i + 2];
+            out.push((b1 << 4) | (b2 >> 2));
+            if i + 3 < vals.len() {
+                let b3 = vals[i + 3];
+                out.push((b2 << 6) | b3);
+            }
+        }
+        i += 4;
+    }
+    Some(out)
+}
+
+fn extract_expiry_from_bytes(raw: &[u8]) -> Option<i64> {
+    let val: Value = serde_json::from_slice(raw).ok()?;
+    find_expiry_in_value(&val)
+}
+
+fn find_expiry_in_value(val: &Value) -> Option<i64> {
+    match val {
+        Value::Object(map) => {
+            for key in ["expiry", "expires_at"] {
+                if let Some(v) = map.get(key) {
+                    if let Some(s) = v.as_str() {
+                        if let Some(ts) = parse_rfc3339_epoch(s) {
+                            return Some(ts);
+                        }
+                    } else if let Some(n) = v.as_i64() {
+                        return Some(n);
+                    }
+                }
+            }
+            for v in map.values() {
+                if let Some(ts) = find_expiry_in_value(v) {
+                    return Some(ts);
+                }
+            }
+            None
+        }
+        Value::Array(arr) => {
+            for v in arr {
+                if let Some(ts) = find_expiry_in_value(v) {
+                    return Some(ts);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn parse_rfc3339_epoch(s: &str) -> Option<i64> {
+    // Format: YYYY-MM-DDTHH:MM:SS(.frac)?(Z|[+-]HH:MM)
+    let bytes = s.as_bytes();
+    if bytes.len() < 20 {
+        return None;
+    }
+    if bytes[4] != b'-' || bytes[7] != b'-' || (bytes[10] != b'T' && bytes[10] != b't') {
+        return None;
+    }
+    if bytes[13] != b':' || bytes[16] != b':' {
+        return None;
+    }
+
+    let year: i64 = s.get(0..4)?.parse().ok()?;
+    let month: u32 = s.get(5..7)?.parse().ok()?;
+    let day: u32 = s.get(8..10)?.parse().ok()?;
+    let hour: i64 = s.get(11..13)?.parse().ok()?;
+    let minute: i64 = s.get(14..16)?.parse().ok()?;
+    let second: i64 = s.get(17..19)?.parse().ok()?;
+
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=60).contains(&second)
+    {
+        return None;
+    }
+
+    let mut rest = &s[19..];
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let digits_len = after_dot.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits_len == 0 {
+            return None;
+        }
+        rest = &after_dot[digits_len..];
+    }
+
+    let tz_offset_secs: i64 = if rest == "Z" || rest == "z" {
+        0
+    } else if rest.len() == 6 && (rest.starts_with('+') || rest.starts_with('-')) && &rest[3..4] == ":" {
+        let sign: i64 = if rest.starts_with('+') { 1 } else { -1 };
+        let tz_h: i64 = rest.get(1..3)?.parse().ok()?;
+        let tz_m: i64 = rest.get(4..6)?.parse().ok()?;
+        if !(0..=23).contains(&tz_h) || !(0..=59).contains(&tz_m) {
+            return None;
+        }
+        sign * (tz_h * 3600 + tz_m * 60)
+    } else {
+        return None;
+    };
+
+    let days = days_from_civil(year, month, day);
+    Some(days * 86_400 + hour * 3_600 + minute * 60 + second - tz_offset_secs)
+}
+
+/// Howard Hinnant's algorithm: days since 1970-01-01.
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let m = month as i64;
+    let d = day as i64;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn now_epoch() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn format_expiry_status(expiry: Option<i64>) -> (String, bool) {
+    let Some(exp) = expiry else {
+        return ("token: unknown".to_string(), true);
+    };
+    let diff = exp - now_epoch();
+    if diff <= 0 {
+        ("token: expired (auto-refresh)".to_string(), false)
+    } else if diff < 120 {
+        ("token: valid (<2m)".to_string(), true)
+    } else if diff < 3600 {
+        (format!("token: valid ({}m left)", diff / 60), true)
+    } else {
+        let hrs = diff / 3600;
+        let mins = (diff % 3600) / 60;
+        (format!("token: valid ({hrs}h {mins}m)"), true)
+    }
+}
+
+// --- CLI Commands ---
+
+fn print_help() {
+    println!(
+        "orbit {} - Antigravity CLI account switcher (never touches ~/.gemini)\n\n\
+USAGE:\n  \
+  orbit                 Open interactive TUI account switcher\n  \
+  orbit tui             Open interactive TUI account switcher\n  \
+  orbit <N> [args...]   Activate orbit <N> and launch 'agy [args...]'\n  \
+  orbit save <N>        Save current active keyring session to orbit <N>\n  \
+  orbit status          List saved orbits and active Antigravity session\n  \
+  orbit eject           Clear local keyring session without revoking tokens\n  \
+  orbit --help          Show this help message\n  \
+  orbit --version       Show version\n\n\
+EXAMPLES:\n  \
+  orbit save 1          Save current account as orbit 1\n  \
+  orbit eject           Clear local keyring before 'agy login' for account 2\n  \
+  orbit 2 -c            Switch to orbit 2 and continue the last conversation",
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
+fn cmd_status() -> Result<(), String> {
+    let (entries, active) = load_orbits()?;
+    if entries.is_empty() {
+        println!("No saved orbits found in ~/.agy-orbit.");
+    } else {
+        for entry in &entries {
+            let email = entry.email.as_deref().unwrap_or("unknown email");
+            let (exp_text, _) = format_expiry_status(entry.expiry_epoch);
+            let active_tag = if entry.is_active { " [ACTIVE]" } else { "" };
+            println!(
+                "Orbit {}: {} [key: {}] ({}){}",
+                entry.slot,
+                email,
+                entry.key_kind.username(),
+                exp_text,
+                active_tag
+            );
+        }
+    }
+
+    println!("---");
+    if let Some(act) = active {
+        let email = act.email.as_deref().unwrap_or("unknown email");
+        println!("Keyring: {} [key: {}]", email, act.key_kind.username());
+    } else {
+        println!("Keyring: no active Antigravity session");
+    }
+
+    if let Ok(output) = Command::new("agy").args(["login", "--status"]).output() {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if !stdout.trim().is_empty() {
+            print!("{stdout}");
+        }
+        if !stderr.trim().is_empty() {
+            eprint!("{stderr}");
+        }
+    }
+    Ok(())
+}
+
+// --- Terminal & Ratatui TUI ---
+
+struct TuiGuard {
+    active: bool,
+}
+
+impl TuiGuard {
+    fn enter() -> io::Result<(Self, Terminal<CrosstermBackend<io::Stdout>>)> {
+        enable_raw_mode()?;
+        let mut stdout = io::stdout();
+        execute!(stdout, EnterAlternateScreen)?;
+        let backend = CrosstermBackend::new(stdout);
+        let terminal = Terminal::new(backend)?;
+        Ok((Self { active: true }, terminal))
+    }
+
+    fn leave(&mut self) {
+        if self.active {
+            let _ = disable_raw_mode();
+            let mut stdout = io::stdout();
+            let _ = execute!(stdout, LeaveAlternateScreen);
+            self.active = false;
+        }
+    }
+}
+
+impl Drop for TuiGuard {
+    fn drop(&mut self) {
+        self.leave();
+    }
+}
+
+fn install_panic_hook() {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = disable_raw_mode();
+        let mut stdout = io::stdout();
+        let _ = execute!(stdout, LeaveAlternateScreen);
+        prev(info);
+    }));
+}
+
+struct AppState {
+    entries: Vec<OrbitEntry>,
+    active: Option<ActiveSession>,
+    selected: usize,
+    status_msg: String,
+    is_error: bool,
+}
+
+impl AppState {
+    fn new() -> Result<Self, String> {
+        let (entries, active) = load_orbits()?;
+        let selected = entries.iter().position(|e| e.is_active).unwrap_or(0);
+        Ok(Self {
+            entries,
+            active,
+            selected,
+            status_msg: "Ready. Select an orbit and press Enter to launch agy.".to_string(),
+            is_error: false,
+        })
+    }
+
+    fn reload(&mut self, select_slot: Option<usize>) {
+        match load_orbits() {
+            Ok((entries, active)) => {
+                self.entries = entries;
+                self.active = active;
+                if let Some(slot) = select_slot {
+                    if let Some(idx) = self.entries.iter().position(|e| e.slot == slot) {
+                        self.selected = idx;
+                        return;
+                    }
+                }
+                if self.entries.is_empty() {
+                    self.selected = 0;
+                } else if self.selected >= self.entries.len() {
+                    self.selected = self.entries.len() - 1;
+                }
+            }
+            Err(e) => {
+                self.status_msg = e;
+                self.is_error = true;
+            }
+        }
+    }
+
+    fn move_up(&mut self) {
+        if self.entries.is_empty() {
+            return;
+        }
+        if self.selected == 0 {
+            self.selected = self.entries.len() - 1;
+        } else {
+            self.selected -= 1;
+        }
+    }
+
+    fn move_down(&mut self) {
+        if self.entries.is_empty() {
+            return;
+        }
+        self.selected = (self.selected + 1) % self.entries.len();
+    }
+}
+
+fn render_tui(frame: &mut ratatui::Frame, app: &AppState) {
+    let area = frame.area();
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .margin(1)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Min(8),
+            Constraint::Length(3),
+            Constraint::Length(3),
+        ])
+        .split(area);
+
+    // Header
+    let active_summary = match &app.active {
+        Some(act) => format!(
+            "Active keyring: {} ({})",
+            act.email.as_deref().unwrap_or("unknown"),
+            act.key_kind.badge()
+        ),
+        None => "Active keyring: none (ejected)".to_string(),
+    };
+
+    let header = Paragraph::new(Line::from(vec![
+        Span::styled(
+            " ORBIT // Antigravity Account Switcher ",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw("   "),
+        Span::styled(active_summary, Style::default().fg(Color::Gray)),
+    ]))
+    .block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(Color::DarkGray)),
+    );
+    frame.render_widget(header, chunks[0]);
+
+    // Orbit List
+    let list_block = Block::default()
+        .title(" Saved Orbits (~/.agy-orbit) ")
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Color::Cyan));
+
+    if app.entries.is_empty() {
+        let empty = Paragraph::new(
+            "No saved accounts yet.\n\nPress 'n' to sign in with 'agy login' and save Orbit 1,\nor press 'q' to quit.",
+        )
+        .style(Style::default().fg(Color::Yellow))
+        .wrap(Wrap { trim: true })
+        .block(list_block);
+        frame.render_widget(empty, chunks[1]);
+    } else {
+        let items: Vec<ListItem> = app
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(idx, entry)| {
+                let is_sel = idx == app.selected;
+                let selector = if is_sel { "❯ " } else { "  " };
+                let email = entry.email.as_deref().unwrap_or("<unknown email>");
+                let (exp_text, exp_valid) = format_expiry_status(entry.expiry_epoch);
+
+                let mut spans = vec![
+                    Span::styled(
+                        selector,
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!("[{}] ", entry.slot),
+                        Style::default()
+                            .fg(Color::LightBlue)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!("{email:<32}"),
+                        if is_sel {
+                            Style::default()
+                                .fg(Color::White)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().fg(Color::Gray)
+                        },
+                    ),
+                    Span::styled(
+                        format!(" [{}] ", entry.key_kind.badge()),
+                        Style::default().fg(Color::DarkGray),
+                    ),
+                    Span::styled(
+                        exp_text,
+                        Style::default().fg(if exp_valid {
+                            Color::Green
+                        } else {
+                            Color::Yellow
+                        }),
+                    ),
+                ];
+
+                if entry.is_active {
+                    spans.push(Span::raw("  "));
+                    spans.push(Span::styled(
+                        "● ACTIVE",
+                        Style::default()
+                            .fg(Color::Green)
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                }
+
+                ListItem::new(Line::from(spans))
+            })
+            .collect();
+
+        let list = List::new(items)
+            .block(list_block)
+            .highlight_style(Style::default().bg(Color::Rgb(30, 38, 52)));
+
+        let mut state = ListState::default();
+        state.select(Some(app.selected));
+        frame.render_stateful_widget(list, chunks[1], &mut state);
+    }
+
+    // Status message
+    let status_style = if app.is_error {
+        Style::default().fg(Color::Red)
+    } else {
+        Style::default().fg(Color::Gray)
+    };
+    let status = Paragraph::new(format!(" {}", app.status_msg))
+        .style(status_style)
+        .block(
+            Block::default()
+                .title(" Status ")
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(Color::DarkGray)),
+        );
+    frame.render_widget(status, chunks[2]);
+
+    // Footer keybindings
+    let footer = Paragraph::new(Line::from(vec![
+        Span::styled(" ↑/↓ j/k ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+        Span::raw("Navigate   "),
+        Span::styled("Enter ", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
+        Span::raw("Launch agy   "),
+        Span::styled("n ", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+        Span::raw("New account   "),
+        Span::styled("e ", Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD)),
+        Span::raw("Eject keyring   "),
+        Span::styled("q/Esc ", Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)),
+        Span::raw("Quit"),
+    ]))
+    .block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(Color::DarkGray)),
+    );
+    frame.render_widget(footer, chunks[3]);
+}
+
+fn run_tui() -> Result<(), String> {
+    install_panic_hook();
+    let mut app = AppState::new()?;
+    let (mut guard, mut terminal) =
+        TuiGuard::enter().map_err(|e| format!("Failed to initialize terminal UI: {e}"))?;
+
+    loop {
+        terminal
+            .draw(|f| render_tui(f, &app))
+            .map_err(|e| format!("Failed to draw TUI: {e}"))?;
+
+        if !event::poll(Duration::from_millis(250)).map_err(|e| format!("Event poll error: {e}"))? {
+            continue;
+        }
+
+        let Event::Key(key) = event::read().map_err(|e| format!("Event read error: {e}"))? else {
+            continue;
+        };
+        if key.kind != KeyEventKind::Press {
+            continue;
+        }
+
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            guard.leave();
+            return Ok(());
+        }
+
+        match key.code {
+            KeyCode::Char('q') | KeyCode::Esc => {
+                guard.leave();
+                return Ok(());
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                app.move_up();
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                app.move_down();
+            }
+            KeyCode::Enter => {
+                if let Some(entry) = app.entries.get(app.selected).cloned() {
+                    guard.leave();
+                    activate_orbit(entry.slot)?;
+                    return exec_agy(&[]);
+                } else {
+                    app.status_msg = "No saved orbit selected. Press 'n' to add an account.".to_string();
+                    app.is_error = true;
+                }
+            }
+            KeyCode::Char('e') => match eject_keyring() {
+                Ok(()) => {
+                    app.reload(None);
+                    app.status_msg =
+                        "Local keyring ejected (saved orbit files were not modified or revoked)."
+                            .to_string();
+                    app.is_error = false;
+                }
+                Err(e) => {
+                    app.status_msg = e;
+                    app.is_error = true;
+                }
+            },
+            KeyCode::Char('n') => {
+                let next_slot = next_available_slot(&app.entries);
+                guard.leave();
+
+                if let Err(e) = eject_keyring() {
+                    let (new_guard, new_term) =
+                        TuiGuard::enter().map_err(|err| format!("Failed to restore TUI: {err}"))?;
+                    guard = new_guard;
+                    terminal = new_term;
+                    app.status_msg = e;
+                    app.is_error = true;
+                    continue;
+                }
+
+                println!("Starting 'agy login' for Orbit {next_slot} (saved accounts will not be revoked)...");
+                let login_res = Command::new("agy").arg("login").status();
+
+                let result_msg: Result<(usize, String), String> = match login_res {
+                    Ok(st) if st.success() => match save_orbit(next_slot) {
+                        Ok((path, email, key_kind)) => Ok((
+                            next_slot,
+                            format!(
+                                "Saved Orbit {next_slot} ({}) [{}] to {}",
+                                email.as_deref().unwrap_or("unknown email"),
+                                key_kind.username(),
+                                path.display()
+                            ),
+                        )),
+                        Err(e) => Err(e),
+                    },
+                    Ok(st) => Err(format!("'agy login' exited with status {st}")),
+                    Err(e) => Err(format!("Failed to launch 'agy login': {e}")),
+                };
+
+                let (new_guard, new_term) =
+                    TuiGuard::enter().map_err(|e| format!("Failed to restore TUI: {e}"))?;
+                guard = new_guard;
+                terminal = new_term;
+                let _ = terminal.clear();
+
+                match result_msg {
+                    Ok((slot, msg)) => {
+                        app.reload(Some(slot));
+                        app.status_msg = msg;
+                        app.is_error = false;
+                    }
+                    Err(err_msg) => {
+                        app.reload(None);
+                        app.status_msg = err_msg;
+                        app.is_error = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn run() -> Result<(), String> {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.is_empty() {
+        return run_tui();
+    }
+
+    match args[0].as_str() {
+        "-h" | "--help" | "help" => {
+            print_help();
+            Ok(())
+        }
+        "-V" | "--version" | "version" => {
+            println!("orbit {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        "tui" => run_tui(),
+        "status" => cmd_status(),
+        "eject" => {
+            eject_keyring()?;
+            println!("Local keyring cleared (without revoking Google tokens).");
+            println!("Run 'agy login' with your other account and then 'orbit save <N>'.");
+            Ok(())
+        }
+        "save" => {
+            let slot_str = args
+                .get(1)
+                .ok_or_else(|| "Usage: orbit save <N> (e.g. orbit save 1)".to_string())?;
+            let slot: usize = slot_str
+                .parse()
+                .map_err(|_| format!("Invalid orbit number '{slot_str}'. Must be a positive integer."))?;
+            let (path, email, key_kind) = save_orbit(slot)?;
+            println!(
+                "Saved Orbit {slot} to {} ({}) [key: {}]",
+                path.display(),
+                email.as_deref().unwrap_or("unknown email"),
+                key_kind.username()
+            );
+            Ok(())
+        }
+        other => {
+            if let Ok(slot) = other.parse::<usize>() {
+                if slot == 0 {
+                    return Err("Orbit number must be 1 or greater.".to_string());
+                }
+                activate_orbit(slot)?;
+                exec_agy(&args[1..])
+            } else {
+                Err(format!(
+                    "Unknown command '{other}'. Run 'orbit --help' for usage."
+                ))
+            }
+        }
+    }
+}
+
+fn main() {
+    if let Err(err) = run() {
+        eprintln!("Error: {err}");
+        std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_slot_filename() {
+        assert_eq!(parse_slot_filename("orbit1.json"), Some(1));
+        assert_eq!(parse_slot_filename("orbit12.json"), Some(12));
+        assert_eq!(parse_slot_filename("orbit0.json"), None);
+        assert_eq!(parse_slot_filename("orbit.json"), None);
+        assert_eq!(parse_slot_filename("orbit1a.json"), None);
+        assert_eq!(parse_slot_filename(".orbit1.key"), None);
+    }
+
+    #[test]
+    fn test_next_available_slot() {
+        let mk = |slot| OrbitEntry {
+            slot,
+            email: None,
+            key_kind: KeyKind::Unified,
+            expiry_epoch: None,
+            is_active: false,
+        };
+        assert_eq!(next_available_slot(&[]), 1);
+        assert_eq!(next_available_slot(&[mk(1)]), 2);
+        assert_eq!(next_available_slot(&[mk(1), mk(3)]), 2);
+        assert_eq!(next_available_slot(&[mk(1), mk(2)]), 3);
+    }
+
+    #[test]
+    fn test_parse_rfc3339_epoch() {
+        assert_eq!(parse_rfc3339_epoch("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(
+            parse_rfc3339_epoch("2026-12-16T00:45:02.924330Z"),
+            Some(1_797_381_902)
+        );
+        assert_eq!(
+            parse_rfc3339_epoch("2026-12-15T19:45:02-05:00"),
+            Some(1_797_381_902)
+        );
+        assert_eq!(parse_rfc3339_epoch("invalid"), None);
+    }
+
+    #[test]
+    fn test_extract_email_direct_and_jwt() {
+        let direct = br#"{"id_token_email":"alice@example.com"}"#;
+        assert_eq!(
+            extract_email_from_bytes(direct).as_deref(),
+            Some("alice@example.com")
+        );
+
+        // Header {"alg":"none"} + payload {"email":"bob@example.org"}
+        let jwt = "eyJhbGciOiJub25lIn0.eyJlbWFpbCI6ImJvYkBleGFtcGxlLm9yZyJ9.sig";
+        assert_eq!(extract_email_from_jwt(jwt).as_deref(), Some("bob@example.org"));
+    }
+
+    #[test]
+    fn test_extract_expiry_nested() {
+        let json = br#"{"token":{"expiry":"2026-12-16T00:45:02.924330Z"}}"#;
+        assert_eq!(extract_expiry_from_bytes(json), Some(1_797_381_902));
+    }
+}

@@ -1,0 +1,10 @@
+[package]
+name = "orbit"
+version = "0.1.0"
+edition = "2021"
+description = "Terminal UI and CLI account switcher for Antigravity CLI on Linux"
+
+[dependencies]
+crossterm = "0.28"
+ratatui = "0.29"
+serde_json = "1"
