@@ -717,6 +717,83 @@ fn format_relative_age(updated_at: i64, now: i64) -> String {
     }
 }
 
+fn format_local_reset_clock(epoch: i64, include_date: bool) -> Option<String> {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let t: libc::time_t = epoch as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let ptr = unsafe { libc::localtime_r(&t, &mut tm) };
+    if ptr.is_null() {
+        return None;
+    }
+    if include_date {
+        let month = MONTHS.get(tm.tm_mon as usize).copied().unwrap_or("???");
+        Some(format!(
+            "{} {:02} {:02}:{:02}",
+            month, tm.tm_mday, tm.tm_hour, tm.tm_min
+        ))
+    } else {
+        Some(format!("{:02}:{:02}", tm.tm_hour, tm.tm_min))
+    }
+}
+
+fn format_reset_countdown(reset_epoch: i64, now: i64) -> String {
+    let diff = reset_epoch - now;
+    if diff <= 0 {
+        "ready".to_string()
+    } else if diff < 3600 {
+        format!("in {}m", (diff + 59) / 60)
+    } else if diff < 86_400 {
+        format!("in {}h {:02}m", diff / 3600, (diff % 3600) / 60)
+    } else {
+        format!("in {}d {}h", diff / 86_400, (diff % 86_400) / 3600)
+    }
+}
+
+fn format_bucket_reset(reset_time: Option<&str>, now: i64, force_date: bool) -> String {
+    let Some(iso) = reset_time.map(str::trim).filter(|s| !s.is_empty()) else {
+        return "full".to_string();
+    };
+    let Some(reset_epoch) = parse_rfc3339_epoch(iso) else {
+        return iso.to_string();
+    };
+    if reset_epoch <= now {
+        return "ready".to_string();
+    }
+    let countdown = format_reset_countdown(reset_epoch, now);
+    let include_date = force_date || (reset_epoch - now) >= 86_400;
+    match format_local_reset_clock(reset_epoch, include_date) {
+        Some(clock) => format!("{countdown} · {clock}"),
+        None => countdown,
+    }
+}
+
+fn find_gemini_window<'a>(usage: &'a UsageCache, window: &str) -> Option<&'a QuotaBucket> {
+    usage
+        .buckets
+        .iter()
+        .find(|b| b.group.to_ascii_lowercase().contains("gemini") && b.window == window)
+        .or_else(|| usage.buckets.iter().find(|b| b.window == window))
+}
+
+fn format_status_reset_summary(usage: &UsageCache, now: i64) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(b) = find_gemini_window(usage, "5h") {
+        let rst = format_bucket_reset(b.reset_time.as_deref(), now, false);
+        parts.push(format!("5h: {}% ({rst})", b.percent));
+    }
+    if let Some(b) = find_gemini_window(usage, "weekly") {
+        let rst = format_bucket_reset(b.reset_time.as_deref(), now, true);
+        parts.push(format!("Weekly: {}% ({rst})", b.percent));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" | "))
+    }
+}
+
 fn extract_tier_display_name(raw: &[u8]) -> Option<String> {
     let val: Value = serde_json::from_slice(raw).ok()?;
     val.get("tier_display_name")
@@ -953,7 +1030,7 @@ fn save_usage_cache(dir: &Path, slot: usize, usage: &UsageCache) -> Result<(), S
     Ok(())
 }
 
-fn format_usage_breakdown(usage: &UsageCache) -> String {
+fn format_usage_breakdown(usage: &UsageCache, now: i64) -> String {
     let mut gemini_parts = Vec::new();
     let mut other_parts = Vec::new();
     for b in &usage.buckets {
@@ -962,7 +1039,17 @@ fn format_usage_breakdown(usage: &UsageCache) -> String {
         } else {
             b.window.as_str()
         };
-        let item = format!("{win} {}%", b.percent);
+        let reset_info = b
+            .reset_time
+            .as_deref()
+            .map(|r| {
+                format!(
+                    " ({})",
+                    format_bucket_reset(Some(r), now, win == "weekly")
+                )
+            })
+            .unwrap_or_default();
+        let item = format!("{win} {}%{reset_info}", b.percent);
         if b.group.to_ascii_lowercase().contains("gemini") {
             gemini_parts.push(item);
         } else {
@@ -1346,6 +1433,11 @@ fn cmd_status(refresh: bool) -> Result<(), String> {
                 usage_part,
                 active_tag
             );
+            if let Some(u) = &entry.usage {
+                if let Some(reset_summary) = format_status_reset_summary(u, now) {
+                    println!("  ↳ {reset_summary}");
+                }
+            }
         }
     }
 
@@ -1377,6 +1469,7 @@ fn cmd_usage() -> Result<(), String> {
         return Ok(());
     }
 
+    let now = now_epoch();
     for entry in &entries {
         let email = entry.email.as_deref().unwrap_or("unknown email");
         let active_tag = if entry.is_active { " [ACTIVE]" } else { "" };
@@ -1392,12 +1485,17 @@ fn cmd_usage() -> Result<(), String> {
                     active_tag
                 );
                 for b in &u.buckets {
-                    let reset = b
-                        .reset_time
-                        .as_deref()
-                        .map(|r| format!(" (resets {r})"))
-                        .unwrap_or_default();
-                    println!("  - {} / {}: {}%{}", b.group, b.name, b.percent, reset);
+                    let reset_text = format_bucket_reset(
+                        b.reset_time.as_deref(),
+                        now,
+                        b.window == "weekly",
+                    );
+                    let suffix = if b.reset_time.is_some() {
+                        format!(" (resets {reset_text})")
+                    } else {
+                        " (full)".to_string()
+                    };
+                    println!("  - {} / {}: {}%{}", b.group, b.name, b.percent, suffix);
                 }
             }
             Err(e) => {
@@ -1660,7 +1758,44 @@ fn render_tui(frame: &mut ratatui::Frame, app: &AppState, is_refreshing: bool) {
                 ));
             }
 
-            ListItem::new(Line::from(spans))
+            let mut row_lines = vec![Line::from(spans)];
+            if let Some(u) = &entry.usage {
+                let mut reset_spans = vec![Span::raw("      ")];
+                let b_5h = find_gemini_window(u, "5h");
+                let b_wk = find_gemini_window(u, "weekly");
+                if let Some(b) = b_5h {
+                    let rst = format_bucket_reset(b.reset_time.as_deref(), now, false);
+                    reset_spans.push(Span::styled("5h: ", Style::default().fg(Color::DarkGray)));
+                    reset_spans.push(Span::styled(
+                        format!("{:>3}%", b.percent),
+                        Style::default().fg(quota_color(b.percent)),
+                    ));
+                    reset_spans.push(Span::styled(
+                        format!(" ({rst})"),
+                        Style::default().fg(Color::DarkGray),
+                    ));
+                }
+                if b_5h.is_some() && b_wk.is_some() {
+                    reset_spans.push(Span::styled("  │  ", Style::default().fg(Color::DarkGray)));
+                }
+                if let Some(b) = b_wk {
+                    let rst = format_bucket_reset(b.reset_time.as_deref(), now, true);
+                    reset_spans.push(Span::styled("Weekly: ", Style::default().fg(Color::DarkGray)));
+                    reset_spans.push(Span::styled(
+                        format!("{:>3}%", b.percent),
+                        Style::default().fg(quota_color(b.percent)),
+                    ));
+                    reset_spans.push(Span::styled(
+                        format!(" ({rst})"),
+                        Style::default().fg(Color::DarkGray),
+                    ));
+                }
+                if b_5h.is_some() || b_wk.is_some() {
+                    row_lines.push(Line::from(reset_spans));
+                }
+            }
+
+            ListItem::new(row_lines)
         })
         .collect();
 
@@ -1706,7 +1841,7 @@ fn render_tui(frame: &mut ratatui::Frame, app: &AppState, is_refreshing: bool) {
         if let Some(u) = &entry.usage {
             Line::from(vec![
                 Span::styled(" Quota: ", Style::default().fg(Color::Cyan)),
-                Span::styled(format_usage_breakdown(u), Style::default().fg(Color::Gray)),
+                Span::styled(format_usage_breakdown(u, now), Style::default().fg(Color::Gray)),
             ])
         } else {
             Line::from(vec![
@@ -2300,5 +2435,23 @@ mod tests {
     fn test_extract_expiry_nested() {
         let json = br#"{"token":{"expiry":"2026-12-16T00:45:02.924330Z"}}"#;
         assert_eq!(extract_expiry_from_bytes(json), Some(1_797_381_902));
+    }
+
+    #[test]
+    fn test_reset_countdown_and_bucket_format() {
+        assert_eq!(format_reset_countdown(1000, 1000), "ready");
+        assert_eq!(format_reset_countdown(1000, 1200), "ready");
+        assert_eq!(format_reset_countdown(1900, 1000), "in 15m");
+        assert_eq!(format_reset_countdown(1000 + 4 * 3600 + 12 * 60, 1000), "in 4h 12m");
+        assert_eq!(format_reset_countdown(1000 + 3 * 86_400 + 7 * 3600, 1000), "in 3d 7h");
+
+        assert_eq!(format_bucket_reset(None, 1000, false), "full");
+        assert_eq!(
+            format_bucket_reset(Some("1970-01-01T00:00:00Z"), 1000, false),
+            "ready"
+        );
+        let future = format_bucket_reset(Some("2026-12-23T04:54:07Z"), 1_797_381_902, true);
+        assert!(future.starts_with("in "));
+        assert!(future.contains('·'));
     }
 }

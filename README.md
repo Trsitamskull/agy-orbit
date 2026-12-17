@@ -64,11 +64,13 @@ Run `orbit` (or `orbit tui`) to open the interactive switcher—you can manage, 
 └──────────────────────────────────────────────────────────────────────────────┘
 ┌ Saved Orbits (~/.agy-orbit) ─────────────────────────────────────────────────┐
 │ ❯ [1] user1@example.com   Pro · [███████░░░] 72% left · updated just now ● ACTIVE
+│       5h:  91% (in 4h 12m · 14:35)  │  Weekly:  72% (in 6d 9h · Dec 23 09:35)
 │   [2] user2@example.com   Pro · [██████████] 96% left · updated 2m ago       │
+│       5h: 100% (full)               │  Weekly:  96% (in 3d 15h · Dec 20 15:42)
 │   + [Add new orbit / account] (or press 'n')                                 │
 └──────────────────────────────────────────────────────────────────────────────┘
 ┌ Details & Status ────────────────────────────────────────────────────────────┐
-│ Quota: Google AI Pro | Gemini: weekly 72%, 5h 91% | Claude/GPT: 5h 100%      │
+│ Quota: Google AI Pro | Gemini: weekly 72% (in 6d 9h · Dec 23 09:35), 5h 91%  │
 │ Quotas updated (2/2).                                                        │
 └──────────────────────────────────────────────────────────────────────────────┘
 ┌──────────────────────────────────────────────────────────────────────────────┐
@@ -78,7 +80,7 @@ Run `orbit` (or `orbit tui`) to open the interactive switcher—you can manage, 
 
 ### Live Quota Caching & Background Refresh
 
-- On startup, `orbit` immediately displays cached quotas from `~/.agy-orbit/.orbit<N>.usage.json` (mode `600`) for instant opening.
+- On startup, `orbit` immediately displays cached quotas from `~/.agy-orbit/.orbit<N>.usage.json` (mode `600`), including **5-hour (`5h`)** and **weekly** reset countdowns in your local timezone.
 - In parallel, a background thread queries live plan and quota limits across all saved orbits without blocking arrow-key navigation, automatically updating expired OAuth tokens in `orbit<N>.json` and restoring your active keyring right after.
 - Press **`u`** inside the TUI anytime to trigger a manual refresh (`"Refreshing quotas..."`).
 
